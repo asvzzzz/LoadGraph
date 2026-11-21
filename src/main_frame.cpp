@@ -66,25 +66,26 @@ static wxString FormatUptime(uint64_t totalMs)
 	bool started = false;
 	wxString result;
 
-	auto appendField = [&](uint64_t val) {
+	auto appendField = [&](uint64_t val, const wchar_t* sep) {
 		if (!started && val == 0) return;
+		if (!result.IsEmpty()) result += sep;
 		started = true;
-		if (!result.IsEmpty()) result += ":";
 		result += wxString::Format("%02llu", static_cast<unsigned long long>(val));
 	};
 
-	appendField(yy);
-	appendField(mm);
-	appendField(dd);
+	appendField(yy, L":");
+	appendField(mm, L":");
+	appendField(dd, L":");
 
-	bool hasDate = started; // dd was the last date field; if we reached here, date is present.
-	bool hasTime = (hh > 0 || mi > 0 || ss > 0) || started;
-	if (hasDate && hasTime && result.Last() == ':')
-		result[(size_t)(result.Length() - 1)] = ' ';
-
-	appendField(hh);
-	appendField(mi);
-	appendField(ss);
+	// The date group and the time group are separated by a space, fields
+	// inside a group by a colon. The separator must be chosen when the first
+	// time field is written: at the point where the old code looked for a
+	// trailing ':' the string ended with a digit, so the space was never
+	// emitted and uptimes above one day read "1:02:03:04:05:06".
+	const bool hasDate = started;
+	appendField(hh, hasDate ? L" " : L":");
+	appendField(mi, L":");
+	appendField(ss, L":");
 
 	if (result.IsEmpty()) return "00:00:00 00:00:00";
 	return result;
@@ -94,6 +95,30 @@ static wxString FormatUptime(uint64_t totalMs)
 static double BytesToGbs(uint64_t bytes)
 {
 	return static_cast<double>(bytes) / (1024.0 * 1024.0 * 1024.0);
+}
+
+// Validate a restored window rectangle against the connected displays. The
+// saved geometry comes from loadgraph.cfg and may have been written by another
+// machine or edited by hand; a window that overlaps no display at all cannot be
+// reached or dragged back, so such a rectangle is rejected. wxDisplay needs an
+// initialized wxApp, which is the case here (the frame is built from OnInit).
+static bool IsRectOnScreen(int x, int y, int w, int h)
+{
+	const size_t count = wxDisplay::GetCount();
+	if (count == 0) return true;   // no display information: keep saved values
+
+	const int rw = (w > 0) ? w : 1;
+	const int rh = (h > 0) ? h : 1;
+	for (size_t i = 0; i < count; ++i)
+	{
+		const wxRect r = wxDisplay(i).GetClientArea();
+		// Plain rectangle intersection: one visible pixel is enough, the user
+		// can then move the window back into view.
+		if (x < r.x + r.width && x + rw > r.x &&
+			y < r.y + r.height && y + rh > r.y)
+			return true;
+	}
+	return false;
 }
 
 MainFrame::MainFrame(const wxString& title, const AppConfig& cfg)
@@ -109,6 +134,16 @@ MainFrame::MainFrame(const wxString& title, const AppConfig& cfg)
 	int h = m_cfg.window_h;
 	// (0,0,0,0 means "let OS decide" - default placement).
 	bool hasPos = (x != 0 || y != 0);
+	// The saved rectangle may come from another machine or from a hand-edited
+	// config: a window placed entirely outside every connected display cannot
+	// be reached or moved back, so such a position is discarded. The size is
+	// clamped to the virtual desktop for the same reason.
+	if (hasPos && !IsRectOnScreen(x, y, w, h))
+	{
+		LOGI("Saved window geometry (%d,%d %dx%d) is off screen, using default placement",
+			 x, y, w, h);
+		hasPos = false;
+	}
 	if (!hasPos) { x = 100; y = 100; w = 640; h = 720; }
 
 	wxPoint pos = hasPos ? wxPoint(x, y) : wxDefaultPosition;
@@ -127,7 +162,7 @@ MainFrame::MainFrame(const wxString& title, const AppConfig& cfg)
 	const auto gpus0 = MetricsGetGpus();
 	LOGI("GPU list: %d device(s)", static_cast<int>(gpus0.size()));
 	for (size_t i = 0; i < gpus0.size(); ++i)
-		LOGI("  GPU %d: %hs", static_cast<int>(i), gpus0[i].name.c_str());
+		LOGI("  GPU %d: %s", static_cast<int>(i), gpus0[i].name.c_str());
 
 	// Build the layout first - the View menu needs the created graph panels.
 	RealizeUI();
@@ -217,7 +252,11 @@ MainFrame::MainFrame(const wxString& title, const AppConfig& cfg)
 	     static_cast<int>(m_viewToggles.size()), cw, ch);
 
 	m_timer.SetOwner(this);
-	m_timer.Start(1000);
+	// wxTimer::Start returns false when no timer could be allocated; without a
+	// running timer the window would simply stay at its placeholder values, so
+	// report it instead of failing silently.
+	if (!m_timer.Start(1000))
+		LOGE("Cannot start the 1 s update timer - the graphs stay empty");
 
 }
 
@@ -315,7 +354,6 @@ void MainFrame::RealizeUI()
 	// clipped before the first timer tick triggers a resize).
 	Layout();
 
-	m_lastFullSize = GetClientSize();
 	m_uiCreated = true;
 }
 
@@ -489,6 +527,12 @@ void MainFrame::BuildGpuSection(wxBoxSizer* container, wxWindow* parent)
 			container->Add(row1, 1, wxEXPAND);
 			container->AddSpacer(5);
 		}
+		else
+		{
+			// Nothing to show in this row: a sizer that is never added to a
+			// parent has no owner, so release it here instead of leaking it.
+			delete row1;
+		}
 
 		// Row 2: VRAM + Fan.
 		wxBoxSizer* row2 = new wxBoxSizer(wxHORIZONTAL);
@@ -529,6 +573,11 @@ void MainFrame::BuildGpuSection(wxBoxSizer* container, wxWindow* parent)
 		{
 			container->Add(row2, 1, wxEXPAND);
 			container->AddSpacer(5);
+		}
+		else
+		{
+			// Same as row1: an orphan sizer would never be deleted.
+			delete row2;
 		}
 
 		// Row 3: Power (rounded up to the next multiple of 50 W).
@@ -578,10 +627,13 @@ void MainFrame::BuildTotalPowerRow(wxBoxSizer* container, wxWindow* parent)
 void MainFrame::BuildViewMenu(wxMenuBar* menuBar, const std::map<std::string, bool>& initialState)
 {
 	wxMenu* vm = new wxMenu();
+	// Remembered for AddViewToggleItem()/OnViewToggle(): the run-time insert and
+	// the state persistence need the menu without searching for its title.
+	m_viewMenu = vm;
 
 	auto addToggle = [&](const char* key, const wxString& label)
 	{
-		const int id = wxID_HIGHEST + 100 + static_cast<int>(m_menuIdToKey.size());
+		const int id = NextViewMenuId();
 		m_menuIdToKey[id] = key;
 
 		bool checked = true;
@@ -589,6 +641,8 @@ void MainFrame::BuildViewMenu(wxMenuBar* menuBar, const std::map<std::string, bo
 		if (itS != initialState.end()) checked = itS->second;
 
 		wxMenuItem* mi = vm->AppendCheckItem(id, label);
+		if (!mi) return;
+		m_viewItems[id] = mi;
 		mi->Check(checked);
 
 		Bind(wxEVT_MENU, &MainFrame::OnViewToggle, this, id);
@@ -639,31 +693,24 @@ void MainFrame::OnViewToggle(wxCommandEvent& evt)
 	// Show/hide the panels and resize the window by exactly one row.
 	ApplyHeightAdjustment(itK->second, evt.IsChecked());
 
-	// Persist the checked state of every toggle in the View menu.
-	wxMenuBar* mb = GetMenuBar();
-	if (!mb) return;
-	for (size_t m = 0; m < mb->GetMenuCount(); ++m)
+	// Persist the checked state of every toggle. The items are read through the
+	// pointers saved when they were created: walking all menus by position and
+	// matching the "&View" title would break as soon as the toolkit reorders
+	// items inserted at run time.
+	std::map<std::string, bool> state;
+	bool foundAny = false;
+	for (const auto& kv : m_viewItems)
 	{
-		wxMenu* menu = mb->GetMenu(m);
-		if (!menu) continue;
-
-		std::map<std::string, bool> state;
-		bool foundAny = false;
-		for (size_t i = 0; i < menu->GetMenuItemCount(); ++i)
-		{
-			wxMenuItem* mi = menu->FindItemByPosition(i);
-			if (!mi || !mi->IsCheckable()) continue;
-			const auto itId = m_menuIdToKey.find(mi->GetId());
-			if (itId == m_menuIdToKey.end()) continue;
-			state[itId->second] = mi->IsChecked();
-			foundAny = true;
-		}
-		if (foundAny)
-		{
-			m_cfg.view_menu = state;
-			SaveAppConfig(m_cfg);
-			break;
-		}
+		if (!kv.second) continue;
+		const auto itId = m_menuIdToKey.find(kv.first);
+		if (itId == m_menuIdToKey.end()) continue;
+		state[itId->second] = kv.second->IsChecked();
+		foundAny = true;
+	}
+	if (foundAny)
+	{
+		m_cfg.view_menu = state;
+		SaveAppConfig(m_cfg);
 	}
 }
 
@@ -810,38 +857,38 @@ void MainFrame::EnsureCpuFanPanel(int fanRpm)
 void MainFrame::AddViewToggleItem(const std::string& key, const wxString& label,
                                   const std::string& afterKey)
 {
-	wxMenuBar* mb = GetMenuBar();
-	if (!mb) return;
-
-	wxMenu* vm = nullptr;
-	for (size_t m = 0; m < mb->GetMenuCount(); ++m)
-	{
-		wxMenu* menu = mb->GetMenu(m);
-		if (menu && menu->GetTitle() == "&View") { vm = menu; break; }
-	}
+	// The View menu created in BuildViewMenu(); no menu bar rebuild happens
+	// later, so the saved pointer is the menu the item belongs to.
+	wxMenu* vm = m_viewMenu;
 	if (!vm) return;
 
-	// wxMenu has no lookup by id, so walk the positions to find the reference
-	// entry; when it is absent the item goes to the end of the menu.
+	// Insert right after the reference entry. Its menu item pointer was saved
+	// when the entry was created; this wxWidgets build has no wxMenu lookup by
+	// item, so the position of that exact pointer is found by comparing the
+	// menu's own items. When the reference is gone the item goes to the end.
 	size_t pos = vm->GetMenuItemCount();
-	for (size_t i = 0; i < vm->GetMenuItemCount(); ++i)
+	for (const auto& kv : m_menuIdToKey)
 	{
-		wxMenuItem* mi = vm->FindItemByPosition(i);
-		if (!mi) continue;
-		const auto itId = m_menuIdToKey.find(mi->GetId());
-		if (itId != m_menuIdToKey.end() && itId->second == afterKey)
+		if (kv.second != afterKey) continue;
+		const auto itItem = m_viewItems.find(kv.first);
+		if (itItem == m_viewItems.end() || !itItem->second) break;
+		for (size_t i = 0; i < vm->GetMenuItemCount(); ++i)
 		{
-			pos = i + 1;
-			break;
+			if (vm->FindItemByPosition(i) == itItem->second)
+			{
+				pos = i + 1;
+				break;
+			}
 		}
+		break;
 	}
 
-	// Same id block as BuildViewMenu, continued past the highest used id.
-	const int id = wxID_HIGHEST + 100 + static_cast<int>(m_menuIdToKey.size());
+	const int id = NextViewMenuId();
 	m_menuIdToKey[id] = key;
 
 	wxMenuItem* mi = vm->InsertCheckItem(pos, id, label);
 	if (!mi) return;
+	m_viewItems[id] = mi;
 	const auto itS = m_cfg.view_menu.find(key);
 	mi->Check(itS == m_cfg.view_menu.end() ? true : itS->second);
 	Bind(wxEVT_MENU, &MainFrame::OnViewToggle, this, id);

@@ -3,17 +3,15 @@
 // Usage: LoadGraphTTY [-port N]
 //   -port N : start HTTP server on given port, serve web dashboard
 
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#ifdef PLATFORM_WINDOWS
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-#endif
+// platform.h must be included before the first #ifdef PLATFORM_* guard:
+// it defines PLATFORM_WINDOWS / PLATFORM_LINUX from __linux__ / _WIN32, and
+// CMake does not pass those macros as compile definitions. It also pulls in
+// windows.h with NOMINMAX and WIN32_LEAN_AND_MEAN set (or unistd.h on Linux).
+#include "platform.h"
+
 #include <cstdio>
 #include <cstdlib>
+#include <cerrno>
 #include <cstring>
 #include <cstdint>
 #include <thread>
@@ -25,16 +23,17 @@
 #include <vector>
 
 #ifdef PLATFORM_WINDOWS
+#include <signal.h>   // sig_atomic_t, SetConsoleCtrlHandler support
 #include <io.h>
 #include <fcntl.h>
 #endif
 #ifdef PLATFORM_LINUX
 #include <unistd.h>
+#include <signal.h>
 #include <sys/select.h>
 #include <sys/time.h>
 #endif
 
-#include "platform.h"
 #include "app_config.h"
 #include "power_table.h"
 #include "cpu_monitor.h"
@@ -164,6 +163,22 @@ static void OutputFrame(const std::string& frame)
     fputs(frame.c_str(), stdout);
 #endif
     fflush(stdout);
+}
+
+// Keep adapter names from breaking the text UI: control bytes - above all
+// ESC (0x1B), which would let a corrupted driver string inject arbitrary ANSI
+// sequences - are replaced with spaces. Real names are printable, so this
+// only filters hostile or damaged data.
+static std::string SanitizeName(const std::string& s)
+{
+    std::string out;
+    out.reserve(s.size());
+    for (unsigned char c : s)
+    {
+        if (c < 0x20 || c == 0x7F) out += ' ';
+        else out += static_cast<char>(c);
+    }
+    return out;
 }
 
 // Build a 24-bit ANSI foreground sequence from a hex color string (no '#').
@@ -312,7 +327,11 @@ static std::string BuildFrame(const CpuMetrics& cpu, const RamMetrics& ram,
         out += "\n" + cRam + bar + " " + cReset;
         snprintf(tmp, sizeof(tmp), "%5.1f%%", ram.loadPercent);
         out += cRam + std::string(tmp) + cReset;
-        double ramUsedGb = static_cast<double>(ram.totalBytes - ram.freeBytes) / (1024.0*1024*1024);
+        // free > total (inconsistent counters) would wrap the unsigned
+        // difference into a huge number: clamp instead of printing garbage.
+        const uint64_t ramUsedBytes = (ram.freeBytes < ram.totalBytes)
+                                    ? (ram.totalBytes - ram.freeBytes) : 0ULL;
+        double ramUsedGb = static_cast<double>(ramUsedBytes) / (1024.0*1024*1024);
         double ramTotGb  = static_cast<double>(ram.totalBytes) / (1024.0*1024*1024);
         snprintf(tmp, sizeof(tmp), "%4.1f GB / %4.1f GB", ramUsedGb, ramTotGb);
         out += cDim + std::string(tmp) + cReset;
@@ -325,10 +344,10 @@ static std::string BuildFrame(const CpuMetrics& cpu, const RamMetrics& ram,
         {
             const GpuMetrics& g = gpus[i];
 #ifdef PLATFORM_WINDOWS
-            out += "\n\n" + cBold + AnsiColor(cfg.gpu_name_color.c_str()) + " --- GPU " + std::to_string(i) + ": " + g.name + " ---" + cReset;
+            out += "\n\n" + cBold + AnsiColor(cfg.gpu_name_color.c_str()) + " --- GPU " + std::to_string(i) + ": " + SanitizeName(g.name) + " ---" + cReset;
 #else
             // Same layout as Windows: index + adapter name from NVML/ADL.
-            out += "\n\n" + cBold + cTitle + " --- GPU " + std::to_string(i) + ": " + g.name + " ---" + cReset;
+            out += "\n\n" + cBold + cTitle + " --- GPU " + std::to_string(i) + ": " + SanitizeName(g.name) + " ---" + cReset;
 #endif
 
             if (g.loadPercent >= 0.0)
@@ -404,6 +423,52 @@ static bool PollQuitKey()
 #endif
 
 // ============================================================================
+// Ctrl+C / SIGTERM handling.
+// Without a handler the CRT tears the process down while the HTTP worker
+// thread is still joinable, and ~std::thread of a joinable thread calls
+// std::terminate() - no "Goodbye" path, no MetricsShutdown, log left open.
+// The handler only raises a flag that the main loop checks, so the normal
+// shutdown sequence (StopHttpServer + MetricsShutdown) runs instead.
+// sig_atomic_t is the async-signal-safe type for exactly this pattern.
+// ============================================================================
+static volatile sig_atomic_t g_ttyStopReq = 0;
+
+#ifdef PLATFORM_WINDOWS
+static BOOL WINAPI TtyCtrlHandler(DWORD type)
+{
+    if (type == CTRL_C_EVENT || type == CTRL_CLOSE_EVENT)
+    {
+        g_ttyStopReq = 1;
+        return TRUE;   // handled: the main loop exits and cleans up
+    }
+    return FALSE;      // logoff/shutdown: keep the default behavior
+}
+
+static void InstallQuitHandler()
+{
+    if (!SetConsoleCtrlHandler(TtyCtrlHandler, TRUE))
+        fprintf(stderr, "WARN: SetConsoleCtrlHandler failed err=%lu\n", GetLastError());
+}
+#else
+static void TtySignalHandler(int)
+{
+    g_ttyStopReq = 1;
+}
+
+static void InstallQuitHandler()
+{
+    struct sigaction sa{};
+    sa.sa_handler = TtySignalHandler;
+    sigemptyset(&sa.sa_mask);
+    // No SA_RESTART: select()/read() return EINTR and the loop re-checks the
+    // flag right away, which makes Ctrl+C react within one iteration.
+    sa.sa_flags = 0;
+    sigaction(SIGINT, &sa, nullptr);
+    sigaction(SIGTERM, &sa, nullptr);
+}
+#endif
+
+// ============================================================================
 // Main
 // ============================================================================
 int main(int argc, char* argv[])
@@ -413,11 +478,20 @@ int main(int argc, char* argv[])
     int cliPort = -1;
     for (int i = 1; i < argc; ++i)
     {
-        if (strcmp(argv[i], "-port") == 0 && i + 1 < argc)
+        if (strcmp(argv[i], "-port") == 0)
         {
-            cliPort = atoi(argv[i+1]);
-            if (cliPort <= 0 || cliPort > 65535)
-            { fprintf(stderr, "Invalid port: %s\n", argv[i+1]); return 1; }
+            if (i + 1 >= argc)
+            { fprintf(stderr, "Missing value for -port\n"); return 1; }
+            // strtol + endptr: atoi() would accept "80x" (silently 80) and any
+            // leading whitespace or "+"/"-" sign, so a typo went unnoticed.
+            const char* arg = argv[i + 1];
+            char* end = nullptr;
+            errno = 0;
+            const long v = strtol(arg, &end, 10);
+            if (errno != 0 || end == arg || *end != '\0' ||
+                v < 1 || v > 65535)
+            { fprintf(stderr, "Invalid port: %s\n", arg); return 1; }
+            cliPort = static_cast<int>(v);
             ++i;
         }
         else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0)
@@ -499,6 +573,9 @@ int main(int argc, char* argv[])
     MsrSensor::EnsureDriver(nullptr);
 #endif
 
+    // Installed before the workers start so a Ctrl+C during initialization
+    // still runs the normal cleanup path.
+    InstallQuitHandler();
     MetricsInit();
     if (httpActive)
     {
@@ -511,7 +588,7 @@ int main(int argc, char* argv[])
     auto lastRender = std::chrono::steady_clock::now();
 
 #ifdef PLATFORM_WINDOWS
-    while (!PollQuitKey())
+    while (!PollQuitKey() && !g_ttyStopReq)
     {
         CpuData  cpuData{};
         MetricsGetCpu(cpuData);
@@ -565,7 +642,7 @@ int main(int argc, char* argv[])
     }
 #else // PLATFORM_LINUX
     bool running = true;
-    while (running)
+    while (running && !g_ttyStopReq)
     {
         CpuData  cpuData{};
         MetricsGetCpu(cpuData);

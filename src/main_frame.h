@@ -133,6 +133,14 @@ private:
     std::map<std::string, GraphPanel*> m_viewToggles;
     std::map<int, std::string>         m_menuIdToKey;
 
+    // The View menu itself plus the check items created for it (id -> item).
+    // wxMenu owns the items and the frame owns the menu bar, so the pointers
+    // stay valid for the whole frame lifetime; they let the toggle handler
+    // read the states and the run-time insert find its reference entry
+    // without walking every menu position.
+    wxMenu*                  m_viewMenu = nullptr;
+    std::map<int, wxMenuItem*> m_viewItems;
+
     // Unified GPU category toggles: one checkbox hides/shows this metric type
     // across ALL GPUs simultaneously (e.g. "gpu_load" controls every GPU's
     // load graph). Populated during BuildGpuSection().
@@ -143,13 +151,15 @@ private:
     };
     std::vector<GpuGroupToggle> m_gpuGroupToggles;
 
-    // Last known "full" size (all rows visible). Used to restore the window
-    // when a previously-hidden row is made visible again.
-    wxSize m_lastFullSize;
-
     void BuildViewMenu(wxMenuBar* menuBar,
                        const std::map<std::string, bool>& initialState);
     void OnViewToggle(wxCommandEvent& evt);
+
+    // Allocates the next id for a View check item. A dedicated counter (not
+    // m_menuIdToKey.size()) keeps ids unique even when items are added at run
+    // time or a key is registered twice.
+    int NextViewMenuId() { return ++m_lastViewMenuId; }
+    int m_lastViewMenuId = wxID_HIGHEST + 100;
 
     // View -> CPU fan via Super I/O (Windows only). The probe reads the
     // motherboard monitor chip through direct port access, so the first time it

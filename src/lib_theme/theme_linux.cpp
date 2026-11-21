@@ -77,7 +77,7 @@ namespace
         if (gtk_theme && gtk_theme[0])
         {
             std::string theme = gtk_theme;
-            for (auto& c : theme) c = tolower(c);
+            for (auto& c : theme) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
             return theme.find("dark") != std::string::npos ||
                    theme.find("black") != std::string::npos ||
                    theme.find("night") != std::string::npos;
@@ -125,7 +125,7 @@ namespace
                         if (fgets(buf, sizeof(buf), pipe))
                         {
                             std::string val(buf);
-                            for (auto& c : val) c = tolower(c);
+                            for (auto& c : val) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
                             preferDark = (val.find("dark") != std::string::npos ||
                                           val.find("nokto") != std::string::npos ||
                                           val.find("black") != std::string::npos ||
@@ -162,7 +162,7 @@ namespace
                     if (fgets(buf, sizeof(buf), pipe))
                     {
                         std::string val(buf);
-                        for (auto& c : val) c = tolower(c);
+                        for (auto& c : val) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
                         pclose(pipe);
                         return (val.find("dark") != std::string::npos ||
                                 val.find("nokto") != std::string::npos ||
@@ -194,11 +194,14 @@ namespace
 
 bool Theme::Update()
 {
-    // Cache the result for 30 s to avoid popen("gsettings ...") every timer tick.
+    // Cache the result: ReadDarkFlag() may fork a "gsettings" helper through
+    // popen(), which costs tens of milliseconds on the UI thread. A refresh
+    // every two minutes keeps that cost invisible while a live theme switch is
+    // still picked up quickly enough for a cosmetic change.
     // wxDateTime::GetValue() returns time_t (epoch seconds); sufficient as a
     // monotonic-enough wall-clock reference for this purpose (clock skew would
     // only delay cache refresh, never cause spurious updates).
-    static constexpr double kCacheSec = 30.0;
+    static constexpr double kCacheSec = 120.0;
     const bool wasDark = g_dark;
     double now = static_cast<double>(time(nullptr));
     if (now - g_darkCached > kCacheSec || g_darkCached == 0.0)

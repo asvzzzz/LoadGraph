@@ -32,6 +32,17 @@ namespace
 
 bool Theme::Update()
 {
+    // Throttled: the GUI calls this on every one-second timer tick, and a
+    // registry round trip per tick is wasted work for a setting that changes
+    // rarely. GetTickCount64 is monotonic and cheap (no syscall).
+    static constexpr ULONGLONG kRefreshMs = 5000;
+    static ULONGLONG s_lastQuery = 0;
+
+    const ULONGLONG now = GetTickCount64();
+    if (s_lastQuery != 0 && now - s_lastQuery < kRefreshMs)
+        return false;                 // cached: nothing can have changed
+    s_lastQuery = now;
+
     const bool wasDark = g_dark;
     g_dark = ReadDarkFlag();
     return g_dark != wasDark;

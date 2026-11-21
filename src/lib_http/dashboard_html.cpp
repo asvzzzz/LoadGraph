@@ -1,4 +1,6 @@
 #include <cstring>
+#include <cctype>
+#include <string>
 #include "dashboard_html.h"
 
 // HTML dashboard strings - copied from http_server.cpp so both GUI and console
@@ -138,7 +140,11 @@ function makeChart(id, color, yMax) {
         if (c.width  !== cw) c.width  = cw;
         if (c.height !== ch) c.height = ch;
         const ctx = c.getContext('2d');
-        const W = c.width, H = c.height, ymax = curYmax;
+        const W = c.width, H = c.height;
+        // A zero or non-finite scale would turn every coordinate into NaN or
+        // Infinity, and one non-finite point invalidates the whole path, so
+        // the chart would render as empty instead of scaled.
+        const ymax = (curYmax > 0 && isFinite(curYmax)) ? curYmax : 100;
         ctx.clearRect(0, 0, W, H);
         // Grid lines.
         ctx.strokeStyle = 'rgba(255,255,255,0.07)'; ctx.lineWidth = 1;
@@ -178,11 +184,15 @@ function makeChart(id, color, yMax) {
 
     return {
         get ymax() { return curYmax; },
-        set ymax(v) { curYmax = Math.max(curYmax, v); },
+        set ymax(v) { var x = Number(v); if (isFinite(x)) curYmax = Math.max(curYmax, x); },
         get color() { return color; },
         set color(v) { color = v; draw(); },
         push(v) {
-            data.push(Math.max(0, v));
+            // Metrics are sanitized server-side, but a missing field would
+            // arrive as undefined/NaN and poison the curve with NaN points.
+            var x = Number(v);
+            if (!isFinite(x)) x = 0;
+            data.push(Math.max(0, x));
             if (data.length > MAX_P) data.shift();
             attach();
             draw();
@@ -206,8 +216,16 @@ const gpuCharts  = {};
 const gpuFanUnit = {};
 
 // -- Helpers ---------------------------------------------------------------
-function esc(s)  { return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;'); }
-function tempColor(t) { return t > 80 ? '#ff0000' : C.cpuTemp; }
+// HTML text escaping. Quotes are escaped too: esc() output also lands inside
+// unquoted-adjacent attribute-building strings (id="..."), so a name with a
+// quote would break out of it.
+function esc(s)  { return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;')
+                                   .replace(/"/g,'&quot;').replace(/'/g,'&#39;'); }
+// Only a literal #rrggbb may become a CSS color. Colors come from loadgraph.cfg
+// through server-side substitution; anything else (a hand-crafted /api reply or
+// a corrupted config) would otherwise be injected into style attributes.
+function safeColor(c) { return (/^#[0-9a-fA-F]{6}$/.test(c)) ? c : '#76b900'; }
+function tempColor(t) { return safeColor(t > 80 ? '#ff0000' : C.cpuTemp); }
 // Upper bound of a fan chart in RPM: the maximum reported by the card rounded
 // up to 500 RPM, otherwise the shared 0..3000 scale used by the CPU fan chart
 // (NVIDIA NVML and NVAPI report no RPM maximum at all).
@@ -268,7 +286,7 @@ function updateCpu(d) {
   var tcEl = document.getElementById('cpuTempVal');
   if (d.cpu_temp >= 0) {
     var tc = tempColor(d.cpu_temp);
-    tcEl.innerHTML = '<span class="'+tc+'">'+d.cpu_temp.toFixed(0)+' C</span>';
+    tcEl.innerHTML = '<span style="color:'+tc+'">'+d.cpu_temp.toFixed(0)+' C</span>';
     tempChart.push(d.cpu_temp);
     tempChart.color = tc;
   } else { tcEl.textContent = 'N/A'; }
@@ -301,6 +319,14 @@ function clearChartsFrom(sec) {
   rows.forEach(function(r) { r.remove(); });
 }
 
+// Forget the cached chart objects of one GPU card: they hold the curve of a
+// card that is gone, and a card index reused by a different adapter must not
+// inherit it. The key names match the ids built by addSideBySide/addFullRow.
+function dropGpuCharts(i) {
+  ['Load','Temp','Vram','Fan','Pow'].forEach(function(s) { delete gpuCharts['gpu'+i+s+'Chart']; });
+  delete gpuFanUnit[i];
+}
+
 function updateGpu(d) {
   var gpuDiv = document.getElementById('gpuSections');
   var existing = {};
@@ -309,7 +335,11 @@ function updateGpu(d) {
     if (m) existing[parseInt(m[1])] = el;
   });
 
-  if (!d.gpus || d.gpus.length === 0) { gpuDiv.innerHTML = ''; return; }
+  if (!d.gpus || d.gpus.length === 0) {
+    Object.keys(existing).forEach(function(idx) { dropGpuCharts(parseInt(idx, 10)); });
+    gpuDiv.innerHTML = '';
+    return;
+  }
 
   for (var i = 0; i < d.gpus.length; i++) {
     var g   = d.gpus[i];
@@ -354,7 +384,7 @@ static const char* kHtmlPageBody3 = R"(
     var tvEl = document.getElementById('gpu'+i+'TempVal');
     if (g.temperature >= 0) {
       var gtc = tempColor(g.temperature);
-      tvEl.innerHTML = '<span class="'+gtc+'">'+g.temperature.toFixed(0)+' C</span>';
+      tvEl.innerHTML = '<span style="color:'+gtc+'">'+g.temperature.toFixed(0)+' C</span>';
       var tcKey = 'gpu'+i+'TempChart';
       if (!gpuCharts[tcKey]) gpuCharts[tcKey] = makeChart(tcKey, C.gpuTemp, 100);
       gpuCharts[tcKey].push(g.temperature);
@@ -401,6 +431,15 @@ static const char* kHtmlPageBody3 = R"(
       gpuCharts[pKey].push(g.power_watts);
     }
   }
+
+  // Fewer GPUs than the previous frame (adapter disabled or unplugged): the
+  // cards left in the DOM would keep their last frame forever.
+  Object.keys(existing).forEach(function(idx) {
+    var n = parseInt(idx, 10);
+    if (n < d.gpus.length) return;
+    dropGpuCharts(n);
+    existing[n].remove();
+  });
 }
 
 // -- Exact layout: every chart gets the SAME pixel height. The free height of
@@ -571,20 +610,37 @@ std::string RenderDashboard(int port, const AppConfig& cfg)
     return RenderHtml(kHtmlPageHead, GetHtmlBody().c_str(), port, cfg);
 }
 
+// Only a literal 6-hex-digit color may reach the page: the values are embedded
+// into a JS string literal inside <script>, so an unvalidated config value
+// ("a'); alert(1); //") would execute in the dashboard. The parser validates
+// colors already, but RenderHtml is also reachable with a hand-built AppConfig.
+static std::string SafeHtmlColor(const std::string& v, const std::string& fallback)
+{
+    if (v.size() != 6)
+        return "#" + fallback;
+    for (char c : v)
+        if (!std::isxdigit(static_cast<unsigned char>(c)))
+            return "#" + fallback;
+    return "#" + v;
+}
+
 std::string RenderHtml(const char* head, const char* body, int port, const AppConfig& cfg)
 {
+    // Defaults for invalid values: the compiled-in AppConfig defaults, so the
+    // dashboard keeps its intended palette instead of turning black or green.
+    const AppConfig def;
     struct Rep { const char* from; std::string to; };
     Rep reps[] = {
-        { "%CPU_LOAD%",   "#" + cfg.cpu_load_color },
-        { "%CPU_TEMP%",   "#" + cfg.cpu_temp_color },
-        { "%CPU_POWER%",  "#" + cfg.cpu_power_color },
-        { "%RAM%",        "#" + cfg.ram_color },
-        { "%GPU_LOAD%",   "#" + cfg.gpu_load_color },
-        { "%GPU_TEMP%",   "#" + cfg.gpu_temp_color },
-        { "%GPU_VRAM%",   "#" + cfg.gpu_vram_color },
-        { "%GPU_FAN%",    "#" + cfg.gpu_fan_color },
-        { "%GPU_POWER%",  "#" + cfg.gpu_power_color },
-        { "%TOTAL_POWER%", "#" + cfg.total_power_color },
+        { "%CPU_LOAD%",    SafeHtmlColor(cfg.cpu_load_color,    def.cpu_load_color)    },
+        { "%CPU_TEMP%",    SafeHtmlColor(cfg.cpu_temp_color,    def.cpu_temp_color)    },
+        { "%CPU_POWER%",   SafeHtmlColor(cfg.cpu_power_color,   def.cpu_power_color)   },
+        { "%RAM%",         SafeHtmlColor(cfg.ram_color,         def.ram_color)         },
+        { "%GPU_LOAD%",    SafeHtmlColor(cfg.gpu_load_color,    def.gpu_load_color)    },
+        { "%GPU_TEMP%",    SafeHtmlColor(cfg.gpu_temp_color,    def.gpu_temp_color)    },
+        { "%GPU_VRAM%",    SafeHtmlColor(cfg.gpu_vram_color,    def.gpu_vram_color)    },
+        { "%GPU_FAN%",     SafeHtmlColor(cfg.gpu_fan_color,     def.gpu_fan_color)     },
+        { "%GPU_POWER%",   SafeHtmlColor(cfg.gpu_power_color,   def.gpu_power_color)   },
+        { "%TOTAL_POWER%", SafeHtmlColor(cfg.total_power_color, def.total_power_color) },
     };
 
     std::string result;
