@@ -2,10 +2,12 @@
 #define LOGGER_H
 
 #include <cstdio>
-#include <ctime>
 #include <cstdarg>
+#include <mutex>
 
 // Simple file logger using stdio. Works with both wxWidgets and standalone builds.
+// Thread-safe: the GUI timer and the sensor polling threads both call LOGI,
+// so every access to the shared FILE* is serialized by a mutex.
 class Logger
 {
 public:
@@ -15,6 +17,7 @@ public:
     // running instances truncate each other - last startup wins.
     static void Init(const char* filename)
     {
+        std::lock_guard<std::mutex> lock(s_mtx);
         if (s_file) fclose(s_file);
         s_file = fopen(filename, "w");
         if (!s_file)
@@ -23,6 +26,7 @@ public:
 
     static void Close()
     {
+        std::lock_guard<std::mutex> lock(s_mtx);
         if (s_file)
         {
             fflush(s_file);
@@ -31,38 +35,43 @@ public:
         }
     }
 
-    static bool IsOpen() { return s_file != nullptr; }
+    static bool IsOpen()
+    {
+        std::lock_guard<std::mutex> lock(s_mtx);
+        return s_file != nullptr;
+    }
 
     static void Info(const char* fmt, ...)
     {
-        if (!s_file) return;
-        time_t now = time(nullptr);
-        char timeStr[64];
-        strftime(timeStr, sizeof(timeStr), "%H:%M:%S", localtime(&now));
         va_list args;
         va_start(args, fmt);
-        vfprintf(s_file, fmt, args);
+        write(fmt, args);
         va_end(args);
-        fprintf(s_file, "\n");
-        fflush(s_file);
     }
 
     static void Error(const char* fmt, ...)
     {
-        if (!s_file) return;
-        time_t now = time(nullptr);
-        char timeStr[64];
-        strftime(timeStr, sizeof(timeStr), "%H:%M:%S", localtime(&now));
         va_list args;
         va_start(args, fmt);
-        vfprintf(s_file, fmt, args);
+        write(fmt, args);
         va_end(args);
-        fprintf(s_file, "\n");
-        fflush(s_file);
     }
 
 private:
     static FILE* s_file;
+
+    // Shared implementation of Info/Error: one lock acquisition per record, so
+    // concurrent writers cannot interleave parts of the same line.
+    static void write(const char* fmt, va_list args)
+    {
+        std::lock_guard<std::mutex> lock(s_mtx);
+        if (!s_file) return;
+        vfprintf(s_file, fmt, args);
+        fputc('\n', s_file);
+        fflush(s_file);
+    }
+
+    static std::mutex s_mtx;
 };
 
 #define LOGI(...) Logger::Info(__VA_ARGS__)

@@ -19,12 +19,49 @@
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <unistd.h>
 
+// Async-signal-safe crash reporter: fprintf/fflush take the stderr lock and
+// may malloc - if the fatal signal arrived inside malloc/printf (typical heap
+// corruption), that would deadlock the process instead of letting it die.
+// write() to an unbuffered fd is the only safe call here, so the message is
+// formatted by hand into a fixed buffer.
 static void CrashHandler(int sig)
 {
-    fprintf(stderr, "Caught signal %d\n", sig);
-    fflush(stderr);
+    char buf[64] = "Caught signal ";
+    size_t pos = sizeof("Caught signal ") - 1;
+    unsigned u = (unsigned)sig;
+    char digits[12];
+    size_t dn = 0;
+    do { digits[dn++] = (char)('0' + (u % 10u)); u /= 10u; } while (u && dn < sizeof(digits));
+    while (dn > 0 && pos < sizeof(buf)) buf[pos++] = digits[--dn];
+    if (pos < sizeof(buf)) buf[pos++] = '\n';
+    ssize_t r = write(STDERR_FILENO, buf, pos);
+    (void)r;
     _exit(128 + sig);
+}
+
+// Alternate signal stack: a stack-overflow SIGSEGV cannot be handled on the
+// exhausted stack itself, so give the handler its own arena.
+static void InstallCrashSignals(void)
+{
+    static stack_t altStack;
+    static char altStackMem[64 * 1024];
+    altStack.ss_sp = altStackMem;
+    altStack.ss_size = sizeof(altStackMem);
+    altStack.ss_flags = 0;
+    if (sigaltstack(&altStack, nullptr) != 0)
+        return;
+
+    struct sigaction sa{};
+    sa.sa_handler = CrashHandler;
+    sigemptyset(&sa.sa_mask);
+    // SA_ONSTACK: run on the alternate arena; SA_NODEFER: the handler only
+    // does write()+_exit(), a second fault must re-raise, not recurse.
+    sa.sa_flags = SA_ONSTACK | SA_NODEFER;
+    const int fatal[] = { SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT };
+    for (int s : fatal)
+        sigaction(s, &sa, nullptr);
 }
 #endif
 
@@ -90,7 +127,7 @@ public:
 #endif
 
 #ifdef PLATFORM_LINUX
-        signal(SIGSEGV, CrashHandler);
+        InstallCrashSignals();
         // Ctrl+C / pkill / terminal close must not kill the process directly:
         // the handler only records the signal, the GUI timer turns it into a
         // normal window close so OnClose() saves config and stops the sensors.
@@ -141,7 +178,14 @@ public:
                 LOGI("Elevated helper mode (--install-driver).");
                 const int rc = MsrSensor::RunInstallHelper(nullptr);
                 Logger::Close();
+                // The exit code must reach the parent process that started this
+                // elevated instance via ShellExecute("runas") and waits on it.
+                // This build of wxWidgets has no wxApp::SetExitCode and a false
+                // return from OnInit always exits with 0, so terminate here
+                // directly: no window was created, no worker thread started,
+                // the log is already closed, so the OS reclaims everything.
                 exit(rc);
+                return false;
             }
         }
 #endif
@@ -162,7 +206,7 @@ public:
             LOGI("Creating frame...");
             MainFrame* frame = nullptr;
             try { frame = new MainFrame(L"LoadGraph", appCfg); }
-            catch (const std::exception& e) { LOGE("MainFrame ctor exception: %hs", e.what()); throw; }
+            catch (const std::exception& e) { LOGE("MainFrame ctor exception: %s", e.what()); throw; }
             catch (...) { LOGE("MainFrame ctor: unknown exception"); throw; }
             if (!frame) return false;
             LOGI("Frame created 0x%p", static_cast<void*>(frame));
@@ -183,7 +227,7 @@ public:
         }
         catch (const std::exception& e)
         {
-            LOGE("Exception: %hs", e.what());
+            LOGE("Exception: %s", e.what());
 #ifdef PLATFORM_WINDOWS
             WriteCrashLog(e.what());
             WriteCrashLog("\n");
@@ -201,6 +245,15 @@ public:
 
     int OnExit() override
     {
+        // Runs on EVERY exit path, including OnInit() returning false after the
+        // HTTP server or the sensor singletons were already started (the frame
+        // that normally stops them was never created). Without this, the
+        // static g_httpThread would die joinable -> std::terminate(), and the
+        // collector threads would leak. Both calls are idempotent, so the
+        // normal close path (MainFrame::OnClose) is unaffected.
+        // Order matters: the HTTP readers go first, then MetricsShutdown.
+        StopHttpServer();
+        MetricsShutdown();
         Logger::Close();
         return wxApp::OnExit();
     }

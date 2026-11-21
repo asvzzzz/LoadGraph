@@ -12,7 +12,8 @@
 
 // Starts the HTTP web dashboard server on cfg.http_port, bound to the
 // interface from cfg.http_bind ("all" = every interface by default,
-// "localhost"/"loopback" = 127.0.0.1, or a concrete dotted IPv4 address).
+// "localhost"/"loopback" = 127.0.0.1, or a concrete dotted IPv4 address;
+// an unparseable value fails safe and binds loopback only).
 // All endpoints are protected with HTTP Basic auth using cfg.http_user /
 // cfg.http_pass captured at this moment (cfg.http_auth = false or empty
 // user = auth disabled); edits to the credentials in loadgraph.cfg apply
@@ -29,10 +30,11 @@
 // already running, returns true without restarting it.
 bool StartHttpServer(const AppConfig& cfg);
 
-// Stops the server if running: signals the accept loop and joins the thread.
-// Blocks up to ~1 second (loop select timeout), plus up to the 5 s socket I/O
-// timeout when a client stalls in the middle of a request. Safe to call when
-// the server is not running.
+// Stops the server if running: signals the accept loop, closes the client
+// socket that is currently in flight (so a stalled request cannot hold the
+// loop for its 5 s I/O timeout) and joins the thread. Typically returns in
+// well under a second; the select() timeout bounds the worst case.
+// Safe to call when the server is not running.
 void StopHttpServer();
 
 // True while the server accept thread is running.

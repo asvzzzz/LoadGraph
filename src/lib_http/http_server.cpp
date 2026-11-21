@@ -210,6 +210,21 @@ static std::atomic<bool> g_httpStopReq{false};
 static std::thread g_httpThread;
 static std::mutex  g_httpMtx;
 
+// In-flight client socket of the accept loop. The loop serves one client at
+// a time; a stalled client keeps it inside recv/send for the full 5 s socket
+// timeout, which delays the flag check and with it StopHttpServer()/join()
+// on the UI thread. StopHttpServer therefore closes this socket to wake the
+// loop up. The atomic exchange transfers handle ownership to whichever side
+// obtained the value, so the socket is closed exactly once on every race.
+#ifdef PLATFORM_WINDOWS
+using HttpSocket = SOCKET;
+static const HttpSocket kHttpInvalidSocket = INVALID_SOCKET;
+#else
+using HttpSocket = int;
+static const HttpSocket kHttpInvalidSocket = -1;
+#endif
+static std::atomic<HttpSocket> g_httpActiveClient{kHttpInvalidSocket};
+
 // ============================================================================
 // HTTP Basic auth (RFC 7617). Credentials come from loadgraph.cfg
 // (http_user / http_pass) and are captured once in StartHttpServer();
@@ -583,6 +598,24 @@ static std::string EscapeRaw(const std::string& rawReq)
     return r;
 }
 
+// Same control-byte escaping as EscapeRaw, applied to a single NUL-terminated
+// token (method/path from the request line). A newline cannot occur there,
+// but other control bytes can, so the fields are escaped to keep one request
+// on one log line and to prevent forged log entries.
+static std::string EscapeToken(const char* token)
+{
+    std::string r;
+    if (!token) return r;
+    for (const unsigned char* c = reinterpret_cast<const unsigned char*>(token);
+         *c && r.size() < 512; ++c)
+    {
+        if (*c < 0x20 || *c >= 0x7F)
+        { char hex[8]; snprintf(hex, sizeof(hex), "\\x%02x", *c); r += hex; }
+        else r += (char)*c;
+    }
+    return r;
+}
+
 // One line per invalid event: "HH:MM:SS ip:port METHOD PATH -> CODE".
 // rawReq != nullptr appends the sanitized request text (401/403/404); the
 // no-request case has no text to log. Never called for valid 200 responses.
@@ -601,12 +634,14 @@ static void HttpLogAccess(const char* peer, const char* method, const char* path
     localtime_r(&now, &tmNow);
 #endif
     if (strftime(ts, sizeof(ts), "%H:%M:%S", &tmNow) == 0) ts[0] = '\0';
+    const std::string m = EscapeToken(method);
+    const std::string p = EscapeToken(path);
     if (rawReq)
         fprintf(g_httpLogFile, "%s %s %s %s -> %d raw: %s\n",
-                ts, peer, method, path, status, EscapeRaw(*rawReq).c_str());
+                ts, peer, m.c_str(), p.c_str(), status, EscapeRaw(*rawReq).c_str());
     else
         fprintf(g_httpLogFile, "%s %s %s %s -> %d\n",
-                ts, peer, method, path, status);
+                ts, peer, m.c_str(), p.c_str(), status);
     fflush(g_httpLogFile);
     // Track the real file length for the size cap.
     const long pos = ftell(g_httpLogFile);
@@ -726,6 +761,14 @@ static void HttpServeLoop(SOCKET srv, int port, const AppConfig& cfg)
     DWORD rcvTimeout = 5000;
     DWORD sndTimeout = 5000;
 
+    // Close the just-finished client, honoring ownership hand-off with
+    // StopHttpServer(): whoever's exchange returned a real socket closes it.
+    auto endClient = [&](SOCKET c)
+    {
+        if (g_httpActiveClient.exchange(kHttpInvalidSocket) != kHttpInvalidSocket)
+            closesocket(c);
+    };
+
     while (!g_httpStopReq.load())
     {
         fd_set rf; FD_ZERO(&rf); FD_SET(srv, &rf);
@@ -738,6 +781,7 @@ static void HttpServeLoop(SOCKET srv, int port, const AppConfig& cfg)
         int peerLen = sizeof(peer);
         SOCKET client = accept(srv, (sockaddr*)&peer, &peerLen);
         if (client == INVALID_SOCKET) continue;
+        g_httpActiveClient.store(client);
         char peerTxt[40];
         PeerText(peer, peerTxt, sizeof(peerTxt));
 
@@ -751,7 +795,7 @@ static void HttpServeLoop(SOCKET srv, int port, const AppConfig& cfg)
             // Connection with no request bytes (port scan, aborted client):
             // record the IP anyway.
             HttpLogAccess(peerTxt, "-", "-", 0, nullptr);
-            closesocket(client);
+            endClient(client);
             continue;
         }
         req[n] = '\0';
@@ -769,7 +813,7 @@ static void HttpServeLoop(SOCKET srv, int port, const AppConfig& cfg)
         {
             HttpLogAccess(peerTxt, method, path, 403, &reqStr);
             SendForbidden(client);
-            closesocket(client);
+            endClient(client);
             continue;
         }
 
@@ -778,7 +822,7 @@ static void HttpServeLoop(SOCKET srv, int port, const AppConfig& cfg)
         {
             HttpLogAccess(peerTxt, method, path, 401, &reqStr);
             SendUnauthorized(client);
-            closesocket(client);
+            endClient(client);
             continue;
         }
 
@@ -796,12 +840,12 @@ static void HttpServeLoop(SOCKET srv, int port, const AppConfig& cfg)
                 "%s"
                 "Content-Length: %u\r\n\r\n",
                 kSecurityHeaders, (unsigned int)kLoadGraphIcoSize);
-            if (hlen <= 0 || hlen >= (int)sizeof(hdr)) { closesocket(client); continue; }
+            if (hlen <= 0 || hlen >= (int)sizeof(hdr)) { endClient(client); continue; }
             // Send header - if client disconnected mid-header, stop immediately.
             int sent = 0;
             while (sent < hlen)
             { int sn = send(client, hdr + sent, hlen - sent, 0); if (sn <= 0) break; sent += sn; }
-            if (sent < hlen) { closesocket(client); continue; }
+            if (sent < hlen) { endClient(client); continue; }
             // Send body.
             const unsigned char* p = kLoadGraphIcoBytes;
             size_t rem = kLoadGraphIcoSize;
@@ -812,7 +856,7 @@ static void HttpServeLoop(SOCKET srv, int port, const AppConfig& cfg)
                 if (sn <= 0) break;
                 p += sn; rem -= sn;
             }
-            closesocket(client);
+            endClient(client);
             continue;
         }
         else
@@ -820,7 +864,7 @@ static void HttpServeLoop(SOCKET srv, int port, const AppConfig& cfg)
             // Unknown path or method: invalid request, log the raw text.
             HttpLogAccess(peerTxt, method, path, 404, &reqStr);
             SendNotFound(client);
-            closesocket(client);
+            endClient(client);
             continue;
         }
 
@@ -835,7 +879,7 @@ static void HttpServeLoop(SOCKET srv, int port, const AppConfig& cfg)
             isMetrics ? "application/json" : "text/html; charset=utf-8",
             kSecurityHeaders,
             (unsigned int)body.size());
-        if (hlen <= 0 || hlen >= (int)sizeof(hdr)) { closesocket(client); continue; }
+        if (hlen <= 0 || hlen >= (int)sizeof(hdr)) { endClient(client); continue; }
 
         int total = hlen, sent = 0;
         while (sent < total)
@@ -844,7 +888,7 @@ static void HttpServeLoop(SOCKET srv, int port, const AppConfig& cfg)
         while (sent < total)
         { int sn = send(client, body.c_str() + sent, total - sent, 0); if (sn <= 0) break; sent += sn; }
 
-        closesocket(client);
+        endClient(client);
     }
     // srv is closed by the thread wrapper (HttpClose), not here.
 }
@@ -942,6 +986,14 @@ static void SendNotFound(int client)
 // Accept loop on the already-bound socket; runs on the server thread.
 static void HttpServeLoop(int srv, int port, const AppConfig& cfg)
 {
+    // Close the just-finished client, honoring ownership hand-off with
+    // StopHttpServer(): whoever's exchange returned a real socket closes it.
+    auto endClient = [&](int c)
+    {
+        if (g_httpActiveClient.exchange(kHttpInvalidSocket) != kHttpInvalidSocket)
+            close(c);
+    };
+
     while (!g_httpStopReq.load())
     {
         fd_set rf; FD_ZERO(&rf); FD_SET(srv, &rf);
@@ -954,6 +1006,7 @@ static void HttpServeLoop(int srv, int port, const AppConfig& cfg)
         socklen_t peerLen = sizeof(peer);
         int client = accept(srv, (sockaddr*)&peer, &peerLen);
         if (client < 0) continue;
+        g_httpActiveClient.store(client);
         char peerTxt[40];
         PeerText(peer, peerTxt, sizeof(peerTxt));
 
@@ -973,7 +1026,7 @@ static void HttpServeLoop(int srv, int port, const AppConfig& cfg)
             // Connection with no request bytes (port scan, aborted client):
             // record the IP anyway.
             HttpLogAccess(peerTxt, "-", "-", 0, nullptr);
-            close(client);
+            endClient(client);
             continue;
         }
         req[n] = '\0';
@@ -991,7 +1044,7 @@ static void HttpServeLoop(int srv, int port, const AppConfig& cfg)
         {
             HttpLogAccess(peerTxt, method, path, 403, &reqStr);
             SendForbidden(client);
-            close(client);
+            endClient(client);
             continue;
         }
 
@@ -1000,7 +1053,7 @@ static void HttpServeLoop(int srv, int port, const AppConfig& cfg)
         {
             HttpLogAccess(peerTxt, method, path, 401, &reqStr);
             SendUnauthorized(client);
-            close(client);
+            endClient(client);
             continue;
         }
 
@@ -1017,14 +1070,14 @@ static void HttpServeLoop(int srv, int port, const AppConfig& cfg)
                 "%s"
                 "Content-Length: %u\r\n\r\n",
                 kSecurityHeaders, (unsigned int)kLoadGraphIcoSize);
-            if (hlen <= 0 || hlen >= (int)sizeof(hdr)) { close(client); continue; }
+            if (hlen <= 0 || hlen >= (int)sizeof(hdr)) { endClient(client); continue; }
             // MSG_NOSIGNAL in every send below: SIGPIPE is not ignored in this
             // application, so writing to a socket the browser already closed
             // would terminate the whole program.
             int sent = 0;
             while (sent < hlen)
             { int sn = send(client, hdr + sent, hlen - sent, MSG_NOSIGNAL); if (sn <= 0) break; sent += sn; }
-            if (sent < hlen) { close(client); continue; }
+            if (sent < hlen) { endClient(client); continue; }
             const unsigned char* p = kLoadGraphIcoBytes;
             size_t rem = kLoadGraphIcoSize;
             while (rem > 0)
@@ -1034,7 +1087,7 @@ static void HttpServeLoop(int srv, int port, const AppConfig& cfg)
                 if (sn <= 0) break;
                 p += sn; rem -= sn;
             }
-            close(client);
+            endClient(client);
             continue;
         }
         else
@@ -1042,7 +1095,7 @@ static void HttpServeLoop(int srv, int port, const AppConfig& cfg)
             // Unknown path or method: invalid request, log the raw text.
             HttpLogAccess(peerTxt, method, path, 404, &reqStr);
             SendNotFound(client);
-            close(client);
+            endClient(client);
             continue;
         }
 
@@ -1057,7 +1110,7 @@ static void HttpServeLoop(int srv, int port, const AppConfig& cfg)
             isMetrics ? "application/json" : "text/html; charset=utf-8",
             kSecurityHeaders,
             (unsigned int)body.size());
-        if (hlen <= 0 || hlen >= (int)sizeof(hdr)) { close(client); continue; }
+        if (hlen <= 0 || hlen >= (int)sizeof(hdr)) { endClient(client); continue; }
 
         int total = hlen, sent = 0;
         while (sent < total)
@@ -1066,7 +1119,7 @@ static void HttpServeLoop(int srv, int port, const AppConfig& cfg)
         while (sent < total)
         { int sn = send(client, body.c_str() + sent, total - sent, MSG_NOSIGNAL); if (sn <= 0) break; sent += sn; }
 
-        close(client);
+        endClient(client);
     }
     // srv is closed by the thread wrapper (HttpClose), not here.
 }
@@ -1093,14 +1146,18 @@ bool StartHttpServer(const AppConfig& cfg)
     if (cfg.http_port <= 0 || cfg.http_port > 65535)
     { fprintf(stderr, "HTTP: invalid port %d\n", cfg.http_port); return false; }
 
-    // Listen interface from cfg.http_bind. An unparseable value falls back to
-    // every interface (the documented default) with a warning.
+    // Listen interface from cfg.http_bind. The documented default ("all") is
+    // an any-interface bind; but an UNPARSEABLE value (typo like "localhos",
+    // config corruption) must fail safe, not fail open: falling back to all
+    // interfaces would silently expose the dashboard plus its login prompt to
+    // the whole network. Such a value therefore binds loopback only.
     in_addr bindAddr{};
     if (!ResolveBindAddress(cfg.http_bind, bindAddr))
     {
-        fprintf(stderr, "HTTP: unknown http_bind value, listening on all interfaces\n");
+        fprintf(stderr, "HTTP: unknown http_bind value \"%s\", "
+                        "falling back to loopback only\n", cfg.http_bind.c_str());
         fflush(stderr);  // stderr may be fully buffered when redirected to a file
-        bindAddr.s_addr = INADDR_ANY;
+        ResolveBindAddress("localhost", bindAddr);
     }
 
 #ifdef PLATFORM_WINDOWS
@@ -1124,6 +1181,17 @@ bool StartHttpServer(const AppConfig& cfg)
     fprintf(stdout, "HTTP: dashboard on http://%s:%d (%s)\n",
             bindTxt[0] ? bindTxt : "0.0.0.0", cfg.http_port,
             bindAddr.s_addr == INADDR_ANY ? "all interfaces" : "single interface");
+    fflush(stdout);
+
+    // Shipped credentials are public knowledge: with the default login still
+    // in place and an any-interface bind, every host on the LAN is one
+    // dictionary attempt away from the dashboard. Warn loudly, do not block.
+    if (cfg.http_auth && cfg.http_user == "load" && cfg.http_pass == "graph")
+    {
+        fprintf(stderr, "HTTP: WARNING - default credentials load/graph are in "
+                        "use, change http_user/http_pass in loadgraph.cfg\n");
+        fflush(stderr);
+    }
 
     g_httpStopReq = false;
     // Snapshot credentials before the thread starts: request handling then
@@ -1156,9 +1224,22 @@ void StopHttpServer()
     std::lock_guard<std::mutex> lock(g_httpMtx);
     if (!g_httpThread.joinable())
         return;
-    // The loop checks the flag after every select() timeout (1 s), so the
-    // join returns quickly without touching the socket from another thread.
+    // The loop checks the flag after every select() timeout (1 s). When a
+    // client stalls, recv/send would otherwise keep the loop busy for the
+    // full 5 s socket timeout - closing the in-flight client returns those
+    // calls immediately, so join() (and the UI thread waiting on it) stays
+    // responsive. Ownership of the handle moves with the exchange value:
+    // exactly one side closes it.
     g_httpStopReq = true;
+    const HttpSocket stalled = g_httpActiveClient.exchange(kHttpInvalidSocket);
+    if (stalled != kHttpInvalidSocket)
+    {
+#ifdef PLATFORM_WINDOWS
+        closesocket(stalled);
+#else
+        close(stalled);
+#endif
+    }
     g_httpThread.join();
 }
 
