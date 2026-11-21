@@ -373,7 +373,7 @@ CpuMonitor::CpuMonitor()
     {
         m_metrics.tdpWatts = static_cast<double>(
             PowerTable::GetCpuTdp(famModel.c_str()));
-        LOGI("CPU family/model: %hs, TDP: %.0f W",
+        LOGI("CPU family/model: %s, TDP: %.0f W",
              famModel.c_str(), m_metrics.tdpWatts);
     }
     else
@@ -444,7 +444,7 @@ double CpuMonitor::ReadRaplPowerWatts()
                 try { m_rapl.maxEnergyUj = std::stoll(maxContent); }
                 catch (...) { m_rapl.maxEnergyUj = 0; }
             }
-            LOGI("RAPL energy counter found: %hs", m_rapl.path.c_str());
+            LOGI("RAPL energy counter found: %s", m_rapl.path.c_str());
         }
         else
         {
@@ -510,7 +510,7 @@ int CpuMonitor::ReadHwmonFanRpm()
             m_hwmonFan.path   = std::move(path);
             m_hwmonFan.source = std::move(source);
             m_hwmonFan.found  = true;
-            LOGI("CPU fan tachometer found: hwmon %hs", m_hwmonFan.source.c_str());
+            LOGI("CPU fan tachometer found: hwmon %s", m_hwmonFan.source.c_str());
         }
         else if (firstScan)
         {
@@ -531,7 +531,7 @@ int CpuMonitor::ReadHwmonFanRpm()
         m_hwmonFan.found   = false;
         m_hwmonFan.path.clear();
         m_hwmonFan.cooldown = kHwmonRetryTicks;
-        LOGI("CPU fan tachometer %hs became unreadable.", m_hwmonFan.source.c_str());
+        LOGI("CPU fan tachometer %s became unreadable.", m_hwmonFan.source.c_str());
         return -1;
     }
 

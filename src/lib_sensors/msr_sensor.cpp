@@ -49,7 +49,16 @@ namespace MsrSensor
     static std::pair<uint32_t, uint32_t> ReadMsrOnCore(uint32_t msr)
     {
         HANDLE hThread = GetCurrentThread();
-        DWORD_PTR oldAff = SetThreadAffinityMask(hThread, 1);
+        // Pin to the first logical processor the process may actually run on:
+        // hardcoding mask 1 (CPU0) fails outright when the process affinity
+        // excludes CPU0 (large servers, affinity-restricted launchers).
+        DWORD_PTR procMask = 0;
+        DWORD_PTR sysMask  = 0;
+        if (!GetProcessAffinityMask(GetCurrentProcess(), &procMask, &sysMask) ||
+            procMask == 0)
+            return {0, 0};
+        const DWORD_PTR coreMask = procMask & (~procMask + 1);  // lowest set bit
+        DWORD_PTR oldAff = SetThreadAffinityMask(hThread, coreMask);
         if (oldAff == 0)
             return {0, 0};
 

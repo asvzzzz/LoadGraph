@@ -90,12 +90,7 @@ bool RamMonitor::QueryMemoryStatus(RamMetrics& metrics)
     return ReadMemInfo(metrics);
 }
 
-bool RamMonitor::QueryRamSpeed(int& speedMhz)
-{
-    // Not available via simple file read on Linux.
-    // Could parse dmidecode output but requires root.
-    speedMhz = -1;
-    return false;
-}
+// NOTE: the former QueryRamSpeed() stub was removed together with the method
+// declaration - nothing called it. RAM speed stays at the default -1 (N/A).
 
 #endif // PLATFORM_LINUX

@@ -443,9 +443,14 @@ bool AmdMonitor::InitAdl()
     // atiadlxx.dll is the 64-bit library of modern Adrenalin drivers,
     // atiadlxy.dll is the legacy 32-bit name.
     const char* dllNames[] = { "atiadlxx.dll", "atiadlxy.dll" };
+    // System-directory-only search: the application directory precedes System32
+    // in the default search order, so a planted DLL there would run arbitrary
+    // code. ERROR_INVALID_PARAMETER (87) = OS without the flag (Win7 RTM).
     for (const char* name : dllNames)
     {
-        m_hAdl = LoadLibraryA(name);
+        m_hAdl = LoadLibraryExA(name, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!m_hAdl && GetLastError() == ERROR_INVALID_PARAMETER)
+            m_hAdl = LoadLibraryA(name);
         if (m_hAdl)
             break;
     }
@@ -509,7 +514,10 @@ bool AmdMonitor::InitAdl()
 /// other metrics keep working, so the failure is not treated as fatal.
 void AmdMonitor::OpenDxgi()
 {
-    m_hDxgi = LoadLibraryA("dxgi.dll");
+    // System-directory-only search, see InitAdl for the rationale.
+    m_hDxgi = LoadLibraryExA("dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!m_hDxgi && GetLastError() == ERROR_INVALID_PARAMETER)
+        m_hDxgi = LoadLibraryA("dxgi.dll");
     if (!m_hDxgi)
     {
         LOGI("AMD: dxgi.dll not loaded, VRAM metrics unavailable.");
@@ -723,10 +731,13 @@ void AmdMonitor::CollectViaAdl(std::vector<GpuMetrics>& out, bool diag)
         ref.func    = a.iFunctionNumber;
         ref.udid    = udid;
         ref.ordinal = static_cast<unsigned>(targets.size());
+        // Bounded copy: a faulty driver may hand over ADL_MAX_PATH arrays
+        // without a terminating NUL, plain std::string assignment would then
+        // read past the structure.
         if (a.strAdapterName[0] != '\0')
-            ref.name = a.strAdapterName;
+            ref.name.assign(a.strAdapterName, StrLenN(a.strAdapterName, ADL_MAX_PATH - 1));
         else if (a.strDisplayName[0] != '\0')
-            ref.name = a.strDisplayName;
+            ref.name.assign(a.strDisplayName, StrLenN(a.strDisplayName, ADL_MAX_PATH - 1));
         else
             ref.name = "AMD GPU";
         targets.push_back(ref);
@@ -1384,6 +1395,10 @@ std::string PciIdsName(const std::string& vendorId, const std::string& deviceId)
                     continue;
                 // Class-subclass ("C ...") and continuation lines (" ...") - skipped.
                 if (line[1] == 'C' || line[1] == ' ')
+                    continue;
+                // Truncated line ("\t<EOF>"): never inspect bytes past the
+                // terminator, they are indeterminate.
+                if (line[2] == '\0' || line[3] == '\0' || line[4] == '\0')
                     continue;
                 // Subsystem lines ("\t\tvvvv dddd ...") are skipped as well:
                 // the device ID sits right after a single tab.

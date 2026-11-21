@@ -77,24 +77,26 @@ struct NvThermalSettings
     } sensor[3];
 };
 
-// NV_GPU_CLOCK_FREQUENCIES_V1 - sizeof = 264 bytes, VER = 1.
-// domain[NVAPI_MAX_GPU_PUBLIC_CLOCKS] where the constant equals 32 in nvapi.h.
+// NV_GPU_CLOCK_FREQUENCIES_V2 - sizeof = 140 bytes, VER = 2. NvAPI_GPU_GetAllClockFrequencies
+// (0xDCB616C3) only accepts V2: version + unit + reserved + clock[32], where each
+// entry carries the frequency itself (kHz) in a 31-bit bit-field (V1 did not).
+// A wrong size or version is rejected with NVAPI_INCOMPATIBLE_VERSION.
 struct NvClockFrequencies
 {
     unsigned int version;
+    unsigned int unit;                       // NV_GPU_CLOCK_FREQUENCIES_UNIT: 0 = current
     unsigned int reserved;
     struct {
         unsigned int bIsPresent : 1;
-        unsigned int reserved   : 31;
-        unsigned int frequency;              // kHz
-    } domain[NVAPI_MAX_GPU_PUBLIC_CLOCKS];
+        unsigned int frequency  : 31;        // kHz
+    } clock[NVAPI_MAX_GPU_PUBLIC_CLOCKS];
 };
 
 // Verify struct sizes match nvapi.h R550+ to prevent silent regressions.
-static_assert(sizeof(NvMemoryInfo)              == 20, "NvMemoryInfo V1 size");
-static_assert(sizeof(NvDynamicPstatesInfoEx)    == 40, "NvDynamicPstatesInfoEx size");
-static_assert(sizeof(NvThermalSettings)         == 68, "NvThermalSettings size");
-static_assert(sizeof(NvClockFrequencies)        == 264, "NvClockFrequencies V1 size");
+static_assert(sizeof(NvMemoryInfo)              == 20,  "NvMemoryInfo V1 size");
+static_assert(sizeof(NvDynamicPstatesInfoEx)    == 40,  "NvDynamicPstatesInfoEx size");
+static_assert(sizeof(NvThermalSettings)         == 68,  "NvThermalSettings size");
+static_assert(sizeof(NvClockFrequencies)        == 140, "NvClockFrequencies V2 size");
 
 #pragma pack(pop)
 
@@ -250,22 +252,26 @@ void GpuMonitor::CollectNvApi(std::vector<GpuMetrics>& out)
     {
         GpuMetrics meta{};
 
-        // GPU name.
+        // GPU name. nvapi_QueryInterface may legally return NULL for optional
+        // interfaces, so check the pointer like for every other NVAPI call.
         char szName[256] = {};
-        if (m_fnGetFullName(hGpus[i], szName, sizeof(szName)) == NVAPI_OK)
+        if (m_fnGetFullName && m_fnGetFullName(hGpus[i], szName) == NVAPI_OK)
             meta.name = szName;
         else
             meta.name = "GPU " + std::to_string(i);
 
-        // GPU load via dynamic pstates.
+        // GPU load via dynamic pstates. Bit 7 of percentage is the NVAPI "value
+        // not available" flag: treat such a sample as no data instead of
+        // reporting a 128..255 percent load.
         if (m_fnGetDynamicPstatesInfoEx)
         {
             NvDynamicPstatesInfoEx pstates{};
             pstates.version = MAKE_NVAPI_VERSION(sizeof(pstates), 1);
             if (m_fnGetDynamicPstatesInfoEx(hGpus[i], &pstates) == NVAPI_OK &&
-                pstates.utilization[0].bIsPresent)
+                pstates.utilization[0].bIsPresent &&
+                (pstates.utilization[0].percentage & 0x80u) == 0)
                 meta.loadPercent = static_cast<double>(
-                    pstates.utilization[0].percentage);
+                    pstates.utilization[0].percentage & 0x7Fu);
         }
 
         // Memory info. NV_DISPLAY_DRIVER_MEMORY_INFO_V1 (20 bytes, VER=1).
@@ -322,23 +328,24 @@ void GpuMonitor::CollectNvApi(std::vector<GpuMetrics>& out)
                 meta.fanRpm = static_cast<int>(rpm);
         }
 
-        // Clock frequencies. bIsPresent is a bit-field, frequency is 31-bit.
-        // domain[NVAPI_MAX_GPU_PUBLIC_CLOCKS] where the constant equals 32.
+        // Clock frequencies (V2 layout). bIsPresent is a bit-field, frequency
+        // is the 31-bit kHz value right in it. unit = 0 requests current clocks.
         if (m_fnGetAllClockFrequencies)
         {
             NvClockFrequencies clocks{};
-            clocks.version = MAKE_NVAPI_VERSION(sizeof(clocks), 1);
+            clocks.version = MAKE_NVAPI_VERSION(sizeof(clocks), 2);
+            clocks.unit    = 0;   // NV_GPU_CLOCK_FREQUENCY_UNIT_CURRENT
             int rcClk = m_fnGetAllClockFrequencies(hGpus[i], &clocks);
             if (diag)
                 LOGI("NvAPI_GPU_GetAllClockFrequencies gpu%u rc=%d", i, rcClk);
             if (rcClk == NVAPI_OK)
             {
-                if (clocks.domain[NVAPI_CLOCK_DOMAIN_GPU].bIsPresent)
+                if (clocks.clock[NVAPI_CLOCK_DOMAIN_GPU].bIsPresent)
                     meta.gpuFreqMhz =
-                        clocks.domain[NVAPI_CLOCK_DOMAIN_GPU].frequency / 1000.0;
-                if (clocks.domain[NVAPI_CLOCK_DOMAIN_MEM].bIsPresent)
+                        clocks.clock[NVAPI_CLOCK_DOMAIN_GPU].frequency / 1000.0;
+                if (clocks.clock[NVAPI_CLOCK_DOMAIN_MEM].bIsPresent)
                     meta.vramFreqMhz =
-                        clocks.domain[NVAPI_CLOCK_DOMAIN_MEM].frequency / 1000.0;
+                        clocks.clock[NVAPI_CLOCK_DOMAIN_MEM].frequency / 1000.0;
             }
         }
 
@@ -477,7 +484,13 @@ void GpuMonitor::CollectNvml(std::vector<GpuMetrics>& out)
 // Dynamically load nvml.dll and resolve required entry points.
 bool GpuMonitor::LoadNvml()
 {
-    m_hNvml = LoadLibraryW(L"nvml.dll");
+    // Search the system directory only: the application directory sits earlier
+    // in the default search order, so a planted "nvml.dll" next to the exe
+    // would inject arbitrary code. ERROR_INVALID_PARAMETER (87) means the OS
+    // predates LOAD_LIBRARY_SEARCH_SYSTEM32 (unpatched Win7) - fall back then.
+    m_hNvml = LoadLibraryExW(L"nvml.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!m_hNvml && GetLastError() == ERROR_INVALID_PARAMETER)
+        m_hNvml = LoadLibraryW(L"nvml.dll");
     if (!m_hNvml)
     {
         LOGI("nvml.dll not found ( GetLastError=%lu ).", GetLastError());
@@ -574,9 +587,13 @@ bool GpuMonitor::LoadNvApi()
 {
     const wchar_t* dllNames[] = { L"nvapi64.dll", L"nvapi.dll" };
 
+    // System-directory-only search (see LoadNvml): blocks nvapi64.dll hijacking
+    // through the application directory.
     for (const wchar_t* name : dllNames)
     {
-        m_hNvApi = LoadLibraryW(name);
+        m_hNvApi = LoadLibraryExW(name, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!m_hNvApi && GetLastError() == ERROR_INVALID_PARAMETER)
+            m_hNvApi = LoadLibraryW(name);
         if (m_hNvApi)
             break;
     }

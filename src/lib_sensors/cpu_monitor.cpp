@@ -35,6 +35,13 @@
 //
 // Returns true and fills outValue on success.
 // ----------------------------------------------------------------------------
+// Enumeration timeout for IEnumWbemClassObject::Next. WBEM_INFINITE is unsafe:
+// a wedged WMI provider would block the polling thread forever, so Stop()/join()
+// could never finish and the application would hang on shutdown. A slow but
+// living provider that exceeds this budget is treated as "no data" and simply
+// retried on the next cooldown cycle.
+static const LONG kWmiEnumTimeoutMs = 15000;
+
 static bool QueryWmiValueRaw(const wchar_t* ns, const wchar_t* query,
                              const wchar_t* prop, double& outValue)
 {
@@ -94,7 +101,7 @@ static bool QueryWmiValueRaw(const wchar_t* ns, const wchar_t* query,
                 if (SUCCEEDED(hres) && ctx->pEnum)
                 {
                     ULONG returned = 0;
-                    if (ctx->pEnum->Next(WBEM_INFINITE, 1, &ctx->pObj, &returned) == S_OK &&
+                    if (ctx->pEnum->Next(kWmiEnumTimeoutMs, 1, &ctx->pObj, &returned) == S_OK &&
                         returned > 0 && ctx->pObj)
                     {
                         VARIANT vt;
@@ -118,6 +125,18 @@ static bool QueryWmiValueRaw(const wchar_t* ns, const wchar_t* query,
                             else if (vt.vt == VT_UI4)
                             {
                                 outValue = static_cast<double>(vt.ulVal);
+                                ctx->ok = true;
+                            }
+                            // CIM_UINT16/CIINT16 properties (MSAcpi_ThermalZoneTemperature
+                            // .CurrentTemperature arrives as VT_I2).
+                            else if (vt.vt == VT_I2)
+                            {
+                                outValue = static_cast<double>(vt.iVal);
+                                ctx->ok = true;
+                            }
+                            else if (vt.vt == VT_UI2)
+                            {
+                                outValue = static_cast<double>(vt.uiVal);
                                 ctx->ok = true;
                             }
                         }
@@ -233,10 +252,13 @@ double CpuMonitor::SampleLoad()
     {
         m_pdhTried = true;
         // PdhAddEnglishCounterW is locale independent (always "\Processor(_Total)\%...").
-        if (PdhOpenQueryW(nullptr, 0, &m_pdhQuery) == ERROR_SUCCESS &&
-            PdhAddEnglishCounterW(m_pdhQuery,
-                                  L"\\Processor(_Total)\\% Processor Time",
-                                  0, &m_pdhCounter) == ERROR_SUCCESS)
+        const DWORD openRc = PdhOpenQueryW(nullptr, 0, &m_pdhQuery);
+        const DWORD addRc  = (openRc == ERROR_SUCCESS)
+            ? PdhAddEnglishCounterW(m_pdhQuery,
+                                    L"\\Processor(_Total)\\% Processor Time",
+                                    0, &m_pdhCounter)
+            : openRc;
+        if (openRc == ERROR_SUCCESS && addRc == ERROR_SUCCESS)
         {
             m_pdhOk = true;
             // Prime the counter: the first collect only establishes a baseline.
@@ -249,8 +271,10 @@ double CpuMonitor::SampleLoad()
         else
         {
             m_pdhOk = false;
-            LOGI("PDH CPU counter FAILED (err=%lu), using GetSystemTimes fallback.",
-                 GetLastError());
+            // PDH reports failures in the returned status codes and does not
+            // set the Win32 last-error - print those codes, not GetLastError.
+            LOGI("PDH CPU counter FAILED (open=%lu add=%lu), using GetSystemTimes fallback.",
+                 openRc, addRc);
             if (m_pdhQuery) { PdhCloseQuery(m_pdhQuery); m_pdhQuery = nullptr; }
             m_pdhCounter = nullptr;
         }
@@ -378,10 +402,14 @@ void CpuMonitor::Collect()
     if (!m_wmiTried && (filled & 3u) != 3u)
     {
         m_wmiTried = true;
-        m_wmiRetry = kWmiRetryTicks;
+        // Arm the cooldown right after the first probe: without this the
+        // "missing sensors" retry at the else-branch below re-ran the full
+        // probe on the very next tick (two full WMI round-trips in a row).
+        m_wmiCooldown = ((m_wmiMask & 2u) || ((m_wmiMask & 1u) && !m_msrOk))
+                            ? 5 : kWmiRetryTicks;
         filled = RefreshWmiSensors(temp, fan, filled);
         m_wmiOk = (m_wmiMask != 0);
-        LOGI("WMI sensor probe: temp=%hs fan=%hs",
+        LOGI("WMI sensor probe: temp=%s fan=%s",
              (m_wmiMask & 1u) ? "OK" : "N/A",
              (m_wmiMask & 2u) ? "OK" : "N/A");
         // Probe every available non-admin source so we know what works on this machine.
@@ -598,14 +626,16 @@ unsigned int CpuMonitor::ProbeWmiSensor(double& tempC, int& fanRpm)
     tempC = -1.0;
     fanRpm = -1;
 
-    // --- Source 1: ACPI thermal zone (temperature in milli-Kelvin) ---
+    // --- Source 1: ACPI thermal zone ---------------------------------------
+    // MSAcpi_ThermalZoneTemperature.CurrentTemperature is CIM_UINT16 in TENTHS
+    // of Kelvin (3010 = 301.0 K = 27.85 C), not milli-Kelvin.
     double raw = -1.0;
     if (QueryWmiValueRaw(L"root\\wmi",
                          L"SELECT CurrentTemperature FROM MSAcpi_ThermalZoneTemperature",
                          L"CurrentTemperature", raw) && raw > 0.0)
     {
-        // Convert milli-Kelvin to Celsius.
-        tempC = raw / 1000.0 - 273.15;
+        // Convert deci-Kelvin to Celsius.
+        tempC = raw / 10.0 - 273.15;
         if (tempC > 0.0 && tempC < 150.0)
         {
             filled |= 1u;
@@ -1171,8 +1201,14 @@ static void DumpWmiObject(IWbemClassObject* pObj)
     if (SUCCEEDED(hr) && psaNames)
     {
         long cnt = 0;
-        if (SafeArrayGetDim(psaNames) != 1) return; // expect a single-dimension BSTR array
-        SafeArrayGetUBound(psaNames, 1, &cnt);
+        if (SafeArrayGetDim(psaNames) != 1 ||
+            SafeArrayGetUBound(psaNames, 1, &cnt) != S_OK || cnt < 0)
+        {
+            // Expect a single-dimension BSTR array; destroy before leaving or
+            // the array returned by GetNames leaks.
+            SafeArrayDestroy(psaNames);
+            return;
+        }
         for (long i = 0; i < cnt; ++i)
         {
             BSTR bName = nullptr;
@@ -1245,7 +1281,7 @@ static void ProbeAllTempSources()
                 {
                     ULONG ret = 0; IWbemClassObject* pObj = nullptr;
                     int rowIdx = 0;
-                    while (pEnum->Next(WBEM_INFINITE, 1, &pObj, &ret) == S_OK && ret > 0)
+                    while (pEnum->Next(kWmiEnumTimeoutMs, 1, &pObj, &ret) == S_OK && ret > 0)
                     {
                         LOGI("DIAG Win32_TemperatureProbe row %d:", rowIdx++);
                         DumpWmiObject(pObj);
@@ -1285,7 +1321,7 @@ static void ProbeAllTempSources()
                 {
                     ULONG ret = 0; IWbemClassObject* pObj = nullptr;
                     int rowIdx = 0;
-                    while (pEnum->Next(WBEM_INFINITE, 1, &pObj, &ret) == S_OK && ret > 0)
+                    while (pEnum->Next(kWmiEnumTimeoutMs, 1, &pObj, &ret) == S_OK && ret > 0)
                     {
                         LOGI("DIAG MSAcpi_ThermalZoneTemperature row %d:", rowIdx++);
                         DumpWmiObject(pObj);
@@ -1315,7 +1351,7 @@ static void ProbeAllTempSources()
             char hex[65 * 4];
             for (unsigned i = 0; i < 64 && i < sz; ++i)
                 snprintf(hex + i * 3, sizeof(hex) - i * 3, "%02X ", (unsigned char)buf[i]);
-            LOGI("DIAG ACPI DSPT first64: %hs", hex);
+            LOGI("DIAG ACPI DSPT first64: %s", hex);
         }
         else
         {
@@ -1331,7 +1367,7 @@ static void ProbeAllTempSources()
 
     // ---- GetSystemFirmwareTable('ACPI', 0x54524143='TRAC') ------------------
     sz = GetSystemFirmwareTable('ACPI', 0x54524143, nullptr, 0);
-    LOGI("DIAG ACPI TRAC firmware table: present=%hs (size=%lu)",
+    LOGI("DIAG ACPI TRAC firmware table: present=%s (size=%lu)",
          sz > 0 ? "YES" : "NO", static_cast<unsigned long>(sz));
 
     // ---- Registry: enumerate HKLM\HARDWARE\DESCRIPTION\System\CentralProcessor\0 ---
@@ -1356,6 +1392,13 @@ static void ProbeAllTempSources()
             if (RegQueryValueExW(hKey, name, nullptr, &type,
                                  reinterpret_cast<LPBYTE>(val), &vsize) == ERROR_SUCCESS)
             {
+                // RegQueryValueExW writes exactly vsize bytes and does not
+                // guarantee NUL termination: terminate at the consumed length
+                // before any "%ls" print, or the logger would read past val[].
+                if (vsize <= sizeof(val) - sizeof(wchar_t))
+                    val[vsize / sizeof(wchar_t)] = L'\0';
+                else
+                    val[sizeof(val) / sizeof(wchar_t) - 1] = L'\0';
                 if (type == REG_SZ || type == REG_EXPAND_SZ)
                     LOGI("DIAG Reg %ls = \"%ls\" (type=%lu)", name, val, static_cast<unsigned long>(type));
                 else if (type == REG_DWORD)
@@ -1425,11 +1468,9 @@ void CpuMonitor::QueryCpuName()
             type == REG_SZ && name[0])
         {
             std::lock_guard<std::mutex> lock(m_mutex);
-#ifdef PLATFORM_WINDOWS
+            // cpu_monitor.cpp is compiled on Windows only (CMakeLists), so the
+            // name buffer is always wchar_t here.
             wcsncpy(m_metrics.cpuName, name, sizeof(m_metrics.cpuName) / sizeof(wchar_t) - 1);
-#else
-            strncpy(m_metrics.cpuName, name.c_str(), sizeof(m_metrics.cpuName) - 1);
-#endif
         }
         RegCloseKey(hKey);
     }
@@ -1437,13 +1478,8 @@ void CpuMonitor::QueryCpuName()
     // CPU names are ASCII; narrow char-by-char (no locale conversion needed).
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-#ifdef PLATFORM_WINDOWS
         for (const wchar_t* p = m_metrics.cpuName; *p; ++p)
             nameA += static_cast<char>(*p);
-#else
-        for (const char* p = m_metrics.cpuName; *p; ++p)
-            nameA += *p;
-#endif
     }
 
     // The ASCII copy is logged: on Windows m_metrics.cpuName is a wchar_t[], so
@@ -1456,7 +1492,7 @@ void CpuMonitor::QueryCpuName()
         std::lock_guard<std::mutex> lock(m_mutex);
         m_metrics.tdpWatts = tdp;
     }
-    LOGI("CPU TDP table lookup: %.0f W (name='%hs')", tdp, nameA.c_str());
+    LOGI("CPU TDP table lookup: %.0f W (name='%s')", tdp, nameA.c_str());
 
     // Physical core count feeds the idle-floor power estimate; detected once
     // before the polling threads start.
@@ -1534,12 +1570,15 @@ void CpuMonitor::ProbeMsrInit()
         { (6u << 16) | (0x17 << 8) | 0,   100 },
     };
     int8_t tjmax = 100;
-    const uint32_t keyWithStep = (family << 16) | (model << 8) | stepping;
+    // Pack with explicit masks: a model >= 0x100 (Penryn 0x10F) intentionally
+    // folds into its 8-bit table form (0x0F), the table is 8-bit keyed; without
+    // the mask the shift would silently collide at arbitrary bit positions.
+    const uint32_t keyWithStep = ((family & 0xFFu) << 16) | ((model & 0xFFu) << 8) | (stepping & 0xFu);
     for (const auto& e : kTjmaxTable)
         if (e.key == keyWithStep) { tjmax = e.tjmax; break; }
     {
         // Fallback: match family+model ignoring stepping (table keys store 0).
-        const uint32_t keyNoStep = (family << 16) | (model << 8);
+        const uint32_t keyNoStep = ((family & 0xFFu) << 16) | ((model & 0xFFu) << 8);
         for (const auto& e : kTjmaxTable)
             if ((e.key & 0xFFFFFF00u) == keyNoStep)
             { tjmax = e.tjmax; break; }

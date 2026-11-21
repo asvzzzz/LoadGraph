@@ -131,7 +131,9 @@ namespace Ring0Msr
             L"WinRing0.dll",
         };
         wchar_t dir[MAX_PATH] = {};
-        if (exeDir) wcscpy_s(dir, exeDir);
+        // _TRUNCATE: an over-long explicit exeDir truncates instead of tripping
+        // the invalid-parameter handler, which would abort the process.
+        if (exeDir) wcscpy_s(dir, _TRUNCATE, exeDir);
         else
         {
             DWORD sz = GetModuleFileNameW(nullptr, dir, MAX_PATH);
@@ -187,20 +189,36 @@ namespace Ring0Msr
         s_fnWrPortB   = reinterpret_cast<FnWritePortByte>(
                         GetProcAddress(s_hDll, "WriteIoPortByte"));
 
+        // One teardown for every failure path: the DLL is unloaded, so leaving
+        // any s_fn* set would keep a dangling pointer that a later code change
+        // could call.
+        auto detach = [](bool callDeinit)
+        {
+            if (callDeinit && s_fnDeinit) s_fnDeinit();
+            FreeLibrary(s_hDll);
+            s_hDll      = nullptr;
+            s_fnInit    = nullptr;
+            s_fnDeinit  = nullptr;
+            s_fnRdmsr   = nullptr;
+            s_fnIsMsr   = nullptr;
+            s_fnDllStatus = nullptr;
+            s_fnDrvType   = nullptr;
+            s_fnReadPort  = nullptr;
+            s_fnReadPortB = nullptr;
+            s_fnWrPortB   = nullptr;
+        };
+
         if (!s_fnInit || !s_fnDeinit || !s_fnRdmsr)
         {
             LOGI("MSR: WinRing0x64.dll missing required exports.");
-            FreeLibrary(s_hDll);
-            s_hDll = nullptr;
+            detach(false);
             return false;
         }
 
         if (!s_fnInit())
         {
             LOGI("MSR: InitializeOls failed.");
-            s_fnDeinit();
-            FreeLibrary(s_hDll);
-            s_hDll = nullptr;
+            detach(true);
             return false;
         }
 
@@ -209,9 +227,7 @@ namespace Ring0Msr
             int dsts = s_fnDllStatus ? s_fnDllStatus() : -1;
             int drvt = s_fnDrvType ? s_fnDrvType() : -1;
             LOGI("MSR: IsMsr=false DllStatus=%d DriverType=%d", dsts, drvt);
-            s_fnDeinit();
-            FreeLibrary(s_hDll);
-            s_hDll = nullptr;
+            detach(true);
             return false;
         }
 
@@ -254,7 +270,7 @@ namespace Ring0Msr
         }
 
         wchar_t exeDirBuf[MAX_PATH] = {};
-        if (exeDir) wcscpy_s(exeDirBuf, exeDir);
+        if (exeDir) wcscpy_s(exeDirBuf, _TRUNCATE, exeDir);
         else
         {
             DWORD sz = GetModuleFileNameW(nullptr, exeDirBuf, MAX_PATH);
@@ -628,6 +644,13 @@ namespace Ring0Msr
             LOGI("MSR: DeviceIoControl failed err=%lu", GetLastError());
             return false;
         }
+        // A buggy driver may report success without filling the output buffer.
+        if (bytesReturned < sizeof(out64))
+        {
+            LOGI("MSR: driver returned %lu of %lu bytes.",
+                 bytesReturned, static_cast<DWORD>(sizeof(out64)));
+            return false;
+        }
 
         outLo = static_cast<uint32_t>(out64 & 0xFFFFFFFF);
         outHi = static_cast<uint32_t>((out64 >> 32) & 0xFFFFFFFF);
@@ -714,6 +737,11 @@ namespace Ring0Msr
             LogPortIoFailure(0, "byte read", GetLastError());
             return false;
         }
+        if (bytesReturned < sizeof(data))
+        {
+            LogPortIoFailure(0, "byte read returned no data", 0);
+            return false;
+        }
         outValue = data;
         return true;
     }
@@ -743,6 +771,11 @@ namespace Ring0Msr
                              &bytesReturned, nullptr))
         {
             LogPortIoFailure(3, "dword read", GetLastError());
+            return 0;
+        }
+        if (bytesReturned < sizeof(outData))
+        {
+            LogPortIoFailure(3, "dword read returned no data", 0);
             return 0;
         }
         return outData;

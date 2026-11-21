@@ -115,10 +115,6 @@ private:
     // bit1 = fan). While WMI owns the fan the value is polled on the 5 s
     // cadence, because RPM is dynamic and the temperature may come from MSR.
     unsigned int m_wmiMask = 0;
-    // Ticks until the whole WMI probe is retried while a sensor is still
-    // missing: LibreHardwareMonitor / OpenHardwareMonitor and the port I/O
-    // driver can be started long after LoadGraph.
-    int  m_wmiRetry  = 0;
     // Switch of the Super I/O probe. m_superIoEnableReq is written by the GUI
     // thread through SetSuperIoFanProbe() (or once at startup), the polling
     // thread only reads it; m_superIoApplied records the state that thread has

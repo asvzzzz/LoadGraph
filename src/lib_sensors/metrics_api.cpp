@@ -20,6 +20,10 @@ static StorageMonitor*  s_storage   = nullptr;
 
 bool MetricsInit()
 {
+    // Idempotent: a second call must not leak the first set of monitors or
+    // start their collector threads twice.
+    if (s_cpu) return true;
+
     s_cpu = new CpuMonitor();
     s_ram = new RamMonitor();
     s_gpu = new GpuMonitor();
@@ -49,6 +53,10 @@ bool MetricsInit()
 
 void MetricsShutdown()
 {
+    // Contract: the HTTP server and every consumer of MetricsGet* must already
+    // be stopped when this runs - the raw pointers below are not synchronized
+    // with concurrent readers. GUI: OnClose stops HTTP first; TTY and the
+    // OnInit-failure path in main.cpp obey the same order.
     if (s_cpu)   { s_cpu->Stop();   delete s_cpu;   s_cpu = nullptr; }
     if (s_ram)   { s_ram->Stop();   delete s_ram;   s_ram = nullptr; }
     if (s_gpu)   { s_gpu->Stop();   delete s_gpu;   s_gpu = nullptr; }
@@ -57,8 +65,10 @@ void MetricsShutdown()
 
 void MetricsGetCpu(CpuData& out)
 {
-    // Zero-initialize to prevent reading garbage from uninitialized padding.
-    std::memset(&out, 0, sizeof(out));
+    // Reset through assignment, NOT std::memset: CpuData holds std::wstring/
+    // std::string, zeroing their internals is undefined behaviour (it only
+    // "works" by accident because deleting a null pointer is a no-op).
+    out = CpuData{};
     if (!s_cpu) return;
     CpuMetrics m{};
     s_cpu->GetMetrics(m);
@@ -73,7 +83,9 @@ void MetricsGetCpu(CpuData& out)
 
 void MetricsGetRam(RamData& out)
 {
-    std::memset(&out, 0, sizeof(out));
+    // RamData is trivially copyable but assigned the same way as CpuData to
+    // keep one safe pattern for all metrics structs.
+    out = RamData{};
     if (!s_ram) return;
     const auto& m = s_ram->GetMetrics();
     out.totalBytes   = m.totalBytes;

@@ -49,7 +49,15 @@ class WindowsStorageMonitor : public StorageMonitor
 public:
     void Start() override
     {
-        m_stop = false;
+        // Guard against a second Start(): assigning to a joinable std::thread
+        // calls std::terminate().
+        if (m_thread.joinable()) return;
+        {
+            // m_stop is read by the polling thread under the mutex - write it
+            // under the same lock to keep the happens-before edge explicit.
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_stop = false;
+        }
         m_thread = std::thread([this] {
             while (true)
             {
@@ -123,8 +131,11 @@ protected:
                         ULONG uCount = 0;
                         while (pEnumerator)
                         {
+                            // Bounded wait: WBEM_INFINITE would keep this
+                            // thread in Next() forever on a wedged provider,
+                            // and Stop()/join() could never complete.
                             HRESULT hr = pEnumerator->Next(
-                                WBEM_INFINITE, 1, &pObj, &uCount);
+                                15000, 1, &pObj, &uCount);
                             if (!SUCCEEDED(hr) || uCount == 0) break;
 
                             StorageData d{};
@@ -145,7 +156,10 @@ protected:
                                 && vt.bstrVal != NULL)
                             {
                                 double sizeDb = _wtof(vt.bstrVal);
-                                d.totalBytes = static_cast<uint64_t>(sizeDb);
+                                // A bogus or negative WMI string must not turn
+                                // into a huge uint64 through the cast.
+                                if (sizeDb > 0.0)
+                                    d.totalBytes = static_cast<uint64_t>(sizeDb);
                             }
                             VariantClear(&vt);
 

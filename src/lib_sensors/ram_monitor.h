@@ -30,7 +30,6 @@ protected:
     void Collect() override;
 private:
     bool QueryMemoryStatus(RamMetrics& metrics);
-    bool QueryRamSpeed(int& speedMhz);
     RamMetrics m_metrics;
 };
 

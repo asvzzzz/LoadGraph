@@ -80,7 +80,8 @@ private:
     // NVAPI function pointer types.
     using FnNvAPI_Initialize           = int (__cdecl*)();
     using FnNvAPI_EnumPhysicalGpus     = int (__cdecl*)(void**, unsigned int*);
-    using FnNvAPI_GPU_GetFullName      = int (__cdecl*)(void*, char*, unsigned int);
+    // NvAPI_GPU_GetFullName(handle, char name[NVAPI_MAX_GPU_FULL_NAME_LEN=100]).
+    using FnNvAPI_GPU_GetFullName      = int (__cdecl*)(void*, char*);
     using FnNvAPI_GPU_GetDynamicPstatesInfoEx = int (__cdecl*)(void*, void*);
     using FnNvAPI_GPU_GetMemoryInfo    = int (__cdecl*)(void*, void*);
     using FnNvAPI_GPU_GetThermalSettings = int (__cdecl*)(void*, unsigned int, void*);
