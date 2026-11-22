@@ -514,6 +514,14 @@ AppConfig LoadAppConfig()
         {
             ReadBoolLoose(p, cfg.http_auth);
         }
+        else if (key == "http_hosts")
+        {
+            // Extra Host names for the rebinding guard, length-capped.
+            std::string v;
+            if (!ReadJsonString(p, v)) SkipValue(p);
+            else if (v.size() <= 512)
+                cfg.http_hosts = v;
+        }
         else if (key == "http_log")
         {
             ReadBoolLoose(p, cfg.http_log);
@@ -703,6 +711,7 @@ void SaveAppConfig(const AppConfig& cfg)
     out += "  \"http_port\": "   + EmitJsonNumber((double)cfg.http_port)   + ",\n";
     out += "  \"http_enabled\": " + std::string(cfg.http_enabled ? "true" : "false") + ",\n";
     out += "  \"http_bind\": "   + EmitJsonString(cfg.http_bind)   + ",\n";
+    out += "  \"http_hosts\": "  + EmitJsonString(cfg.http_hosts)  + ",\n";
     out += "  \"http_user\": "   + EmitJsonString(cfg.http_user)   + ",\n";
     out += "  \"http_pass\": "   + EmitJsonString(cfg.http_pass)   + ",\n";
     out += "  \"http_auth\": "   + std::string(cfg.http_auth ? "true" : "false") + ",\n";

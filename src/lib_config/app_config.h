@@ -38,6 +38,13 @@ struct AppConfig
     // (127.0.0.1 only) or a concrete dotted IPv4 address.
     std::string http_bind   = "all";
 
+    // Extra Host-header names accepted by the DNS-rebinding guard, comma
+    // separated (e.g. "jxjxj.ru,monitor.example.net"). Without this entry the
+    // guard accepts only IP literals, "localhost" and dot-free LAN names, so
+    // serving the dashboard under your own domain would be a 403. A single
+    // "*" accepts any Host (not recommended). Case-insensitive.
+    std::string http_hosts;
+
     // HTTP Basic auth for the web dashboard (RFC 7617). Stored in plaintext
     // in loadgraph.cfg: protect the file via user/profile permissions.
     // Empty http_user disables auth entirely.

@@ -18,8 +18,9 @@
 // cfg.http_pass captured at this moment (cfg.http_auth = false or empty
 // user = auth disabled); edits to the credentials in loadgraph.cfg apply
 // after the next start. Requests whose Host header names a dotted DNS
-// domain instead of an IP address or localhost are refused with 403 (DNS
-// rebinding guard). Every response carries hardening headers (nosniff,
+// domain are refused with 403 unless the name is listed in cfg.http_hosts
+// (comma separated, case insensitive, "*" accepts any host) - DNS rebinding
+// guard. Every response carries hardening headers (nosniff,
 // no-store, DENY, no-referrer, CSP). When cfg.http_log is set, a separate
 // access log loadgraph_http.log is maintained (invalid requests only: client
 // IP:port and raw request text). It is created lazily on the first logged

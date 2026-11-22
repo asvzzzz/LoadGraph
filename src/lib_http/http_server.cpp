@@ -25,6 +25,7 @@
 #include <mutex>
 #include <string>
 #include <system_error>
+#include <vector>
 
 // ============================================================================
 // Cross-platform helpers (pure C++, no platform APIs).
@@ -253,6 +254,56 @@ static void RefreshAuthSnapshot(const AppConfig& cfg)
     g_auth.pass    = cfg.http_pass;
 }
 
+// ============================================================================
+// Host allowlist for the DNS rebinding guard (http_hosts config key). The raw
+// string is parsed once in StartHttpServer(): comma separated names, case
+// insensitive, an optional ":port" suffix in the entry is dropped, a single
+// "*" accepts any Host. Empty (the default) keeps the strict rule: IP
+// literals, "localhost" and dot-free names only.
+// ============================================================================
+static std::mutex             g_hostMtx;
+static std::vector<std::string> g_allowHosts;
+static bool                   g_allowAnyHost = false;
+
+static void RefreshHostAllowlist(const AppConfig& cfg)
+{
+    std::vector<std::string> list;
+    bool any = false;
+    const std::string& spec = cfg.http_hosts;
+
+    size_t i = 0;
+    while (true)
+    {
+        const size_t j = spec.find(',', i);
+        std::string tok = spec.substr(i, (j == std::string::npos) ? std::string::npos : j - i);
+
+        const size_t b = tok.find_first_not_of(" \t");
+        if (b == std::string::npos) tok.clear();
+        else
+        {
+            const size_t e = tok.find_last_not_of(" \t");
+            tok = tok.substr(b, e - b + 1);
+        }
+        for (char& c : tok)
+            if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+
+        // "jxjxj.ru:9115" in the config means the same name.
+        const size_t colon = tok.find(':');
+        if (colon != std::string::npos && (tok.empty() || tok[0] != '['))
+            tok.resize(colon);
+
+        if (tok == "*") any = true;
+        else if (!tok.empty()) list.push_back(tok);
+
+        if (j == std::string::npos) break;
+        i = j + 1;
+    }
+
+    std::lock_guard<std::mutex> lk(g_hostMtx);
+    g_allowHosts.swap(list);
+    g_allowAnyHost = any;
+}
+
 // Base64 decoder; padding is optional. Returns false on any character
 // outside the base64 alphabet.
 static bool Base64Decode(const std::string& in, std::string& out)
@@ -312,9 +363,11 @@ static bool FindHeader(const std::string& req, const char* name, std::string& va
 
 // Host header guard against DNS rebinding. The value is accepted when it is
 // an IP literal (the normal LAN case, http://192.168.x.x:9115), "localhost"
-// or a dot-free LAN name (NetBIOS/mDNS single label such as "nas-box"); a
-// dotted DNS name that is not an IP is rejected, because that is exactly how
-// a page on the internet points its own domain at this machine and then reads
+// or a dot-free LAN name (NetBIOS/mDNS single label such as "nas-box"). A
+// dotted DNS name that is not an IP is rejected unless it is listed in the
+// http_hosts allowlist - that list is how the operator serves the dashboard
+// under their own domain (http://example.com:9115) while pages from the rest
+// of the internet still cannot point their domains at this machine and read
 // /api/metrics as same origin. Requests without a Host header (HTTP/1.0) are
 // accepted - they cannot carry a hostile name.
 static bool HostAllowed(const std::string& req)
@@ -349,6 +402,14 @@ static bool HostAllowed(const std::string& req)
     for (char& c : host)
         if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
     if (host == "localhost") return true;
+
+    // Operator-specified names (http_hosts): exact, case-insensitive match.
+    {
+        std::lock_guard<std::mutex> lk(g_hostMtx);
+        if (g_allowAnyHost) return true;
+        for (const std::string& h : g_allowHosts)
+            if (h == host) return true;
+    }
 
     in_addr  a4;
     in6_addr a6;
@@ -722,8 +783,9 @@ static void SendUnauthorized(SOCKET client)
     SendBuffer(client, resp, len);
 }
 
-// 403: the Host header names a dotted DNS domain instead of an IP address or
-// localhost (DNS rebinding pattern). Nothing about the host is revealed.
+// 403: the Host header names a dotted DNS domain that is neither an IP
+// address, localhost, a dot-free name nor an entry of the http_hosts
+// allowlist (DNS rebinding pattern). Nothing about the host is revealed.
 static void SendForbidden(SOCKET client)
 {
     static const char body[] = "Invalid Host header.";
@@ -950,8 +1012,9 @@ static void SendUnauthorized(int client)
     SendBuffer(client, resp, len);
 }
 
-// 403: the Host header names a dotted DNS domain instead of an IP address or
-// localhost (DNS rebinding pattern). Nothing about the host is revealed.
+// 403: the Host header names a dotted DNS domain that is neither an IP
+// address, localhost, a dot-free name nor an entry of the http_hosts
+// allowlist (DNS rebinding pattern). Nothing about the host is revealed.
 static void SendForbidden(int client)
 {
     static const char body[] = "Invalid Host header.";
@@ -1197,6 +1260,7 @@ bool StartHttpServer(const AppConfig& cfg)
     // Snapshot credentials before the thread starts: request handling then
     // never touches the caller's AppConfig object.
     RefreshAuthSnapshot(cfg);
+    RefreshHostAllowlist(cfg);
     // Record the access-log switch; the file itself is opened lazily on the
     // first invalid request (append mode, never truncated on restart).
     HttpLogInit(cfg);
