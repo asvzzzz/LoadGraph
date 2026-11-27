@@ -33,7 +33,13 @@ bool MetricsInit()
     // unknown chip, so it stays off unless loadgraph.cfg asks for it. The View
     // menu can raise the request later through MetricsSetSuperIoFanProbe();
     // applying it before CollectNow() makes the first sample use it as well.
-    s_cpu->SetSuperIoFanProbe(LoadAppConfig().superio_fan);
+    // superio_fan_channel pins the tachometer channel (0 = automatic) - on
+    // AIO boards the automatic pick can land on the pump tach.
+    {
+        const AppConfig bootCfg = LoadAppConfig();
+        s_cpu->SetSuperIoFanProbe(bootCfg.superio_fan);
+        s_cpu->SetSuperIoFanChannel(bootCfg.superio_fan_channel);
+    }
 #endif
 
     s_cpu->QueryCpuName();
@@ -142,6 +148,15 @@ bool MetricsSuperIoFanProbeEnabled()
     return s_cpu ? s_cpu->IsSuperIoFanProbeEnabled() : false;
 #else
     return false;
+#endif
+}
+
+void MetricsSetSuperIoFanChannel(int channel)
+{
+#ifdef PLATFORM_WINDOWS
+    if (s_cpu) s_cpu->SetSuperIoFanChannel(channel);
+#else
+    (void)channel;
 #endif
 }
 

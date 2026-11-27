@@ -328,7 +328,7 @@ static void ProbeAllTempSources();
 // of its hardware monitor window, or 0 when no supported chip answers.
 static uint16_t ProbeSuperIoHwm();
 // Forward declaration: decodes the fan tachometers of that window.
-static int ReadSuperIoFanRpm(uint16_t base, bool verbose);
+static int ReadSuperIoFanRpm(uint16_t base, bool verbose, int forcedChannel);
 // Slow retry period of the full WMI probe in polling ticks (1 tick = 1000 ms).
 // A single WMI round trip per 30 s is unmeasurable for the CPU budget and lets
 // a LibreHardwareMonitor instance started after LoadGraph fill the fan row.
@@ -483,6 +483,31 @@ void CpuMonitor::Collect()
         }
     }
 
+    // Channel pin change: re-identify the channels under the new rule. Forcing
+    // the verbose flag re-logs the whole channel table and re-arms the auto
+    // lock, so switching channels is visible in the log without a restart.
+    const int wantChannel = m_superIoChannelReq.load(std::memory_order_relaxed);
+    if (wantChannel != m_superIoChannelApplied)
+    {
+        m_superIoChannelApplied = wantChannel;
+        m_fanIoLogged = false;
+        if (m_fanIoLastRpm >= 0 && !(m_wmiMask & 2u))
+        {
+            // Drop the value the old channel selection produced: until the new
+            // channel answers, the row shows N/A, not the previous channel RPM.
+            m_fanIoLastRpm = -1;
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_metrics.fanRpm = -1;
+        }
+        else
+        {
+            m_fanIoLastRpm = -1;
+        }
+        LOGI("Super I/O fan channel: %s",
+             wantChannel == 0 ? "auto (first running)"
+                              : "pinned, see the channel table below");
+    }
+
     if (wantProbe && fan < 0 && Ring0Msr::IsOpen() && !m_fanIoTried)
     {
         m_fanIoTried = true;
@@ -496,7 +521,8 @@ void CpuMonitor::Collect()
             m_fanIoCool = kSuperIoRefreshTicks;
             // The channel table is logged once, later reads stay quiet unless
             // the sensor appears or disappears.
-            const int ioFan = ReadSuperIoFanRpm(m_fanIoBase, !m_fanIoLogged);
+            const int ioFan = ReadSuperIoFanRpm(m_fanIoBase, !m_fanIoLogged,
+                                                m_superIoChannelApplied);
             m_fanIoLogged = true;
             if (ioFan > 0)
             {
@@ -712,6 +738,13 @@ void CpuMonitor::SetSuperIoFanProbe(bool enable)
 bool CpuMonitor::IsSuperIoFanProbeEnabled() const
 {
     return m_superIoEnableReq.load(std::memory_order_relaxed);
+}
+
+void CpuMonitor::SetSuperIoFanChannel(int channel)
+{
+    if (channel < 0) channel = 0;
+    if (channel > 7) channel = 7;
+    m_superIoChannelReq.store(channel, std::memory_order_relaxed);
 }
 
 // ----------------------------------------------------------------------------
@@ -1133,8 +1166,12 @@ static int NctReadByte(uint16_t base, uint16_t reg)
 // header on the reference design of this chip family, and it is the first entry
 // of the register table, so the first channel that reports a fan is used.
 // Returns the RPM, or -1 when no channel reports a tachometer. verbose logs
-// every channel so the sensor mapping can be checked in the log.
-static int ReadSuperIoFanRpm(uint16_t base, bool verbose)
+// every channel so the sensor mapping can be checked in the log; later calls
+// only log a channel when it starts/stops or its speed jumps by >=200 RPM,
+// which is how a connected header is identified in practice (touch the fan,
+// watch which channel drops). forcedChannel: 0 = automatic, 1..7 = report
+// only FAN1..FAN7 (a pinned channel that stops returns 0 = N/A).
+static int ReadSuperIoFanRpm(uint16_t base, bool verbose, int forcedChannel)
 {
     static constexpr size_t kFanChannels =
         sizeof(kNctFanCountRegs) / sizeof(kNctFanCountRegs[0]);
@@ -1172,14 +1209,28 @@ static int ReadSuperIoFanRpm(uint16_t base, bool verbose)
     for (size_t i = 0; i < kFanChannels; ++i)
     {
         const uint16_t reg = kNctFanCountRegs[i];
-        // Little endian 16 bit word: LSB at reg, MSB at reg + 1.
-        const int lo = NctReadByte(base, reg);
-        const int hi = NctReadByte(base, static_cast<uint16_t>(reg + 1));
-        if (lo < 0 || hi < 0)
+        // Little endian 16 bit word: LSB at reg, MSB at reg + 1. The two byte
+        // reads are not atomic: if the counter updates between them the word
+        // tears into a wildly wrong value (observed as 187 -> 5152 -> 187 RPM
+        // spikes). Read the MSB before and after the LSB; when it moved, take
+        // a fresh consistent pair.
+        int hi = NctReadByte(base, static_cast<uint16_t>(reg + 1));
+        int lo = NctReadByte(base, reg);
+        if (hi < 0 || lo < 0)
         {
             LOGI("Super I/O: tachometer register 0x%03X read failed",
                  static_cast<unsigned int>(reg));
             return -1;
+        }
+        const int hiAgain = NctReadByte(base, static_cast<uint16_t>(reg + 1));
+        if (hiAgain < 0)
+            return -1;
+        if (hiAgain != hi)
+        {
+            hi = hiAgain;
+            lo = NctReadByte(base, reg);
+            if (lo < 0)
+                return -1;
         }
 
         // 13 bit counter, exactly as the nct6775 driver's fan_from_reg13:
@@ -1198,7 +1249,80 @@ static int ReadSuperIoFanRpm(uint16_t base, bool verbose)
             LOGI("Super I/O fan%u: count=0x%04X rpm=%u",
                  static_cast<unsigned int>(i) + 1u, count, val);
 
-        if (s_lockedChannel < 0)
+        // Plausibility filter. The index/data port window is shared: another
+        // hardware monitor using the same port driver can address it between
+        // our index write and data read, and a hijacked byte pair decodes as
+        // an impossible speed (observed: 170 -> 5152 -> 170 RPM in one
+        // second). Fans have inertia, so a change of more than 2500 RPM
+        // between two 1 s samples is not physical: keep the last accepted
+        // value and require a genuinely new level twice in a row before
+        // following it. Starting/stopping (the 0 side) is always accepted.
+        static unsigned int s_lastGood[kFanChannels]      = { 0 };
+        static bool         s_lastGoodValid[kFanChannels] = { false };
+        static unsigned int s_pending[kFanChannels]       = { 0 };
+        static bool         s_pendingValid[kFanChannels]  = { false };
+        if (verbose)
+        {
+            for (size_t k = 0; k < kFanChannels; ++k)
+            {
+                s_lastGoodValid[k] = false;
+                s_pendingValid[k]  = false;
+            }
+            s_lastGood[i]      = val;
+            s_lastGoodValid[i] = true;
+        }
+        else if (s_lastGoodValid[i] && val != 0u && s_lastGood[i] != 0u &&
+                 (val >= s_lastGood[i] + 2500u || s_lastGood[i] >= val + 2500u))
+        {
+            if (s_pendingValid[i] && s_pending[i] == val)
+            {
+                // The implausible level persisted for two samples: real.
+                s_pendingValid[i] = false;
+                s_lastGood[i]     = val;
+            }
+            else
+            {
+                s_pending[i]      = val;
+                s_pendingValid[i] = true;
+                val               = s_lastGood[i];   // hold the sane sample
+            }
+        }
+        else
+        {
+            s_pendingValid[i] = false;
+            s_lastGood[i]     = val;
+            s_lastGoodValid[i] = true;
+        }
+
+        // Transition log for the running probe: a channel that starts, stops
+        // or changes by at least 200 RPM. Normal PWM jitter stays far below
+        // that, so the log stays quiet until something is touched or the load
+        // ramps - exactly what identifies which header is which fan.
+        static int  s_lastRpm[kFanChannels] = { 0 };
+        static bool s_lastValid[kFanChannels] = { false };
+        if (!verbose)
+        {
+            const int  prev = s_lastRpm[i];
+            const bool big  = val >= (unsigned int)prev + 200u ||
+                              (unsigned int)prev >= val + 200u;
+            if (!s_lastValid[i] || prev == 0 || val == 0 || big)
+            {
+                if (s_lastValid[i] && prev != (int)val)
+                    LOGI("Super I/O fan%u: %d -> %u RPM (count 0x%04X)",
+                         static_cast<unsigned int>(i) + 1u, prev, val, count);
+                s_lastRpm[i]  = static_cast<int>(val);
+                s_lastValid[i] = true;
+            }
+        }
+
+        if (forcedChannel >= 1)
+        {
+            // Operator pinned this channel: report it even when it is idle
+            // (val 0 -> the caller shows N/A instead of another fan).
+            if (static_cast<int>(i) == forcedChannel - 1)
+                rpm = static_cast<int>(val);
+        }
+        else if (s_lockedChannel < 0)
         {
             // First channel that reports a running fan becomes the CPU fan.
             if (val > 0)

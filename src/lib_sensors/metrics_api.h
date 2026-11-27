@@ -86,6 +86,14 @@ void MetricsSetSuperIoFanProbe(bool enable);
 // Current request state of that probe.
 bool MetricsSuperIoFanProbeEnabled();
 
+// Pins the tachometer channel used for the CPU fan row: 0 = automatic (the
+// first channel that reports a running fan), 1..7 = FAN1..FAN7 of the monitor
+// chip. With an AIO / water cooling the automatic pick can land on a pump or
+// chassis tach because the radiator fans are not wired to the board at all;
+// loadgraph.cfg ("superio_fan_channel") and the change log next to it help
+// identify the right channel. Windows only.
+void MetricsSetSuperIoFanChannel(int channel);
+
 // Fetch current storage metrics. Thread-safe. Returns empty vector if none.
 std::vector<StorageData> MetricsGetStorage();
 

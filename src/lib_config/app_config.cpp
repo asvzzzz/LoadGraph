@@ -487,6 +487,14 @@ AppConfig LoadAppConfig()
         {
             ReadBoolLoose(p, cfg.superio_fan);
         }
+        else if (key == "superio_fan_channel")
+        {
+            // 0 = auto, 1..7 = pin FAN1..FAN7.
+            double v = 0.0;
+            if (!ReadJsonNumber(p, v)) SkipValue(p);
+            else if (v >= 0 && v <= 7)
+                cfg.superio_fan_channel = static_cast<int>(v);
+        }
         else if (key == "superio_warn_ok")
         {
             // Set by the View menu once the user confirmed the one time
@@ -718,6 +726,7 @@ void SaveAppConfig(const AppConfig& cfg)
     out += "  \"http_log\": "    + std::string(cfg.http_log  ? "true" : "false") + ",\n";
     out += "  \"log_file\": "    + std::string(cfg.log_file     ? "true"  : "false") + ",\n";
     out += "  \"superio_fan\": "  + std::string(cfg.superio_fan  ? "true"  : "false") + ",\n";
+    out += "  \"superio_fan_channel\": " + EmitJsonNumber((double)cfg.superio_fan_channel) + ",\n";
     out += "  \"superio_warn_ok\": " + std::string(cfg.superio_warn_ok ? "true" : "false") + ",\n";
     out += "  \"window_x\": "    + EmitJsonNumber((double)cfg.window_x)     + ",\n";
     out += "  \"window_y\": "    + EmitJsonNumber((double)cfg.window_y)     + ",\n";

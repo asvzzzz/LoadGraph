@@ -239,6 +239,7 @@ All settings are stored in a single `loadgraph.cfg` JSON file, in the same per-u
   "http_log": true,
   "log_file": false,
   "superio_fan": false,
+  "superio_fan_channel": 0,
   "superio_warn_ok": false,
   // Window position and size — (0,0,0,0 = let OS decide)
   "window_x": 100,
@@ -274,6 +275,15 @@ the limitations section; the same switch is available at runtime under **View ->
 via Super I/O**, which also persists the value. `superio_warn_ok` records that the one-time
 warning about direct port access has been confirmed, so the dialog is never repeated. On
 Linux the CPU fan always comes from `/sys/class/hwmon` and neither key has any effect.
+
+`superio_fan_channel` (Windows only) pins which tachometer of the monitor chip drives the
+CPU fan row: `0` (default) takes the first channel that reports a running fan and keeps it
+locked while the probe runs; `1..7` forces `FAN1..FAN7` (registers `0x4C0..0x4CE`). With
+AIO / water cooling the radiator fans are often driven by their own controller and their
+tachs never reach the board, so the automatically picked channel is then a pump or chassis
+tach. The `loadgraph.log` transition lines (`Super I/O fanN: X -> Y RPM`) name every
+channel that reacts while you touch a fan or load the CPU - use them to find the header,
+then pin it here.
 
 ## Architecture
 

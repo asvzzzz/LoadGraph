@@ -60,6 +60,14 @@ struct AppConfig
     bool    http_log       = true;
     bool    log_file       = false; // GUI and console (TTY): write loadgraph.jsonl snapshots when true
     bool    superio_fan    = false; // enable Super I/O fan probe via WinRing0
+    // Which Super I/O tachometer channel drives the CPU fan chart:
+    // 0 = automatic, the first channel that reports a running fan (default);
+    // 1..7 = force FAN1..FAN7 (register 0x4C0 + 2*(n-1)). On AIO / water
+    // cooling boards the radiator fan tachs often never reach the Super I/O
+    // (the pump and fans run on their own controller), so the automatic pick
+    // may land on the pump or a chassis tach; the transition log names every
+    // channel that changes, and this key pins the intended one.
+    int     superio_fan_channel = 0;
     // One time notice shown the first time the probe is switched on from the
     // View menu. Set to true once the user confirmed it, so the dialog does
     // not repeat on every start.

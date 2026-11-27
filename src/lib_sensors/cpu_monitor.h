@@ -68,6 +68,11 @@ public:
     void SetSuperIoFanProbe(bool enable);
     // Current request state: true when the collector may touch LPC ports.
     bool IsSuperIoFanProbeEnabled() const;
+    // Tachometer channel used for the CPU fan row: 0 = automatic (first
+    // channel that reports a running fan), 1..7 = force FAN1..FAN7. Same
+    // cross-thread pattern as the probe switch: only the request is shared,
+    // the polling thread applies it in Collect().
+    void SetSuperIoFanChannel(int channel);
 #endif
 #ifdef PLATFORM_LINUX
     // Read RAPL package energy counter and return power in watts.
@@ -122,6 +127,10 @@ private:
     // Collect() drop the cached window and identify the chip again.
     std::atomic<bool> m_superIoEnableReq{false};
     bool              m_superIoApplied   = false;
+    // Channel request/applied pair (0 = auto, 1..7 = FAN1..FAN7). A change
+    // re-logs the channel table so the effect of the new setting is visible.
+    std::atomic<int>  m_superIoChannelReq{0};
+    int               m_superIoChannelApplied = 0;
     bool m_fanIoTried  = false;  // true after first Super I/O fan probe attempt
     // Super I/O state after a successful identification: the monitor window
     // base is cached so the tachometers can be re-read without touching the
