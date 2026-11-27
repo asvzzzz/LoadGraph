@@ -20,6 +20,9 @@ static const char* kHtmlPageHead = R"(<!DOCTYPE html>
      identical; only the color differs. */
   h1 { color: var(--c-cpu-title, #76B900); font-size: 13px; flex: 0 0 auto; }
   .cpu-name { color: var(--c-cpu-name, #00bcd4); }
+  /* Header right side: "Uptime: ..." mirrors the GUI header on every tick. */
+  h1 { display: flex; align-items: baseline; }
+  .uptime { margin-left: auto; color: #9aa0b4; font-size: 11px; white-space: nowrap; }
   .gpu-title { color: var(--c-cpu-title, #76B900); font-size: 13px; font-weight: bold;
                flex: 0 0 auto; white-space: nowrap; overflow: hidden;
                text-overflow: ellipsis; }
@@ -69,7 +72,7 @@ static const char* kHtmlPageHead = R"(<!DOCTYPE html>
 </head>)";
 // Split into several literals to avoid MSVC C2026 on large raw strings.
 static const char* kHtmlPageBody1 = R"(<body>
-<h1><span id="cpuName" class="cpu-name"></span></h1>
+<h1><span id="cpuName" class="cpu-name"></span><span id="uptimeVal" class="uptime"></span></h1>
 <div id="connWarn">Warning -- retrying...</div>
 <div class="content">
 
@@ -226,6 +229,35 @@ function esc(s)  { return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;')
 // a corrupted config) would otherwise be injected into style attributes.
 function safeColor(c) { return (/^#[0-9a-fA-F]{6}$/.test(c)) ? c : '#76b900'; }
 function tempColor(t) { return safeColor(t > 80 ? '#ff0000' : C.cpuTemp); }
+
+// Uptime text, mirroring MainFrame::FormatUptime on the GUI side: sub-minute
+// uptimes render as "N s"; longer ones as zero-padded groups with leading
+// zero groups dropped, ":" inside the date/time groups and a space between
+// them (a grabbed day reads "1 02:03:04").
+function pad2(n) { return (n < 10 ? '0' : '') + n; }
+function fmtUptime(ms) {
+  if (!(ms >= 0) || !isFinite(ms)) return '';
+  var s = Math.floor(ms / 1000);
+  var yy = Math.floor(s / 31536000); s %= 31536000;
+  var mo = Math.floor(s / 2592000);  s %= 2592000;
+  var dd = Math.floor(s / 86400);    s %= 86400;
+  var hh = Math.floor(s / 3600);     s %= 3600;
+  var mi = Math.floor(s / 60);
+  var ss = s % 60;
+  if (yy === 0 && mo === 0 && dd === 0 && hh === 0 && mi === 0) return ss + ' s';
+  var groups = [[yy, mo, dd], [hh, mi, ss]];
+  var out = '', started = false;
+  for (var g = 0; g < 2; g++) {
+    for (var i = 0; i < 3; i++) {
+      var v = groups[g][i];
+      if (!started && v === 0) continue;
+      started = true;
+      if (out !== '') out += (i === 0 && g === 1) ? ' ' : ':';
+      out += pad2(v);
+    }
+  }
+  return out === '' ? '00:00:00 00:00:00' : out;
+}
 // Upper bound of a fan chart in RPM: the maximum reported by the card rounded
 // up to 500 RPM, otherwise the shared 0..3000 scale used by the CPU fan chart
 // (NVIDIA NVML and NVAPI report no RPM maximum at all).
@@ -234,6 +266,8 @@ function fanYMax(maxRpm) { return (maxRpm > 0) ? Math.ceil(maxRpm / 500) * 500 :
 // -- CPU section update ----------------------------------------------------
 function updateCpu(d) {
   document.getElementById('cpuName').textContent = d.cpu_name || '';
+  document.getElementById('uptimeVal').textContent =
+      d.uptime_ms ? 'Uptime: ' + fmtUptime(d.uptime_ms) : '';
   document.getElementById('cpuLoadVal').textContent = d.cpu_load.toFixed(1) + '%';
   cpuChart.push(d.cpu_load);
 
