@@ -298,6 +298,24 @@ static std::string BuildFrame(const CpuMetrics& cpu, const RamMetrics& ram,
         out += std::string(tc) + std::string(tmp) + cReset;
     }
 
+    // RAM Usage - bar + value. The CPU rows mirror the GPU section order
+    // (Load, Temp, then RAM in the VRAM slot, Fan, Power), matching the GUI
+    // and the web dashboard.
+    {
+        const std::string bar = BuildProgress("RAM Usage", ram.loadPercent, barCols);
+        out += "\n" + cRam + bar + " " + cReset;
+        snprintf(tmp, sizeof(tmp), "%5.1f%%", ram.loadPercent);
+        out += cRam + std::string(tmp) + cReset;
+        // free > total (inconsistent counters) would wrap the unsigned
+        // difference into a huge number: clamp instead of printing garbage.
+        const uint64_t ramUsedBytes = (ram.freeBytes < ram.totalBytes)
+                                    ? (ram.totalBytes - ram.freeBytes) : 0ULL;
+        double ramUsedGb = static_cast<double>(ramUsedBytes) / (1024.0*1024*1024);
+        double ramTotGb  = static_cast<double>(ram.totalBytes) / (1024.0*1024*1024);
+        snprintf(tmp, sizeof(tmp), "%4.1f GB / %4.1f GB", ramUsedGb, ramTotGb);
+        out += cDim + std::string(tmp) + cReset;
+    }
+
     // CPU Fan - bar + value (only when sensor provides data)
     if (cpu.fanRpm > 0)
     {
@@ -318,22 +336,6 @@ static std::string BuildFrame(const CpuMetrics& cpu, const RamMetrics& ram,
         out += "\n" + cCpuLoad + bar + " " + cReset;
 #endif
         snprintf(tmp, sizeof(tmp), "%5.1f W / %5.0f W TDP", cpu.powerWatts, cpu.tdpWatts);
-        out += cDim + std::string(tmp) + cReset;
-    }
-
-    // RAM Usage - bar + value
-    {
-        const std::string bar = BuildProgress("RAM Usage", ram.loadPercent, barCols);
-        out += "\n" + cRam + bar + " " + cReset;
-        snprintf(tmp, sizeof(tmp), "%5.1f%%", ram.loadPercent);
-        out += cRam + std::string(tmp) + cReset;
-        // free > total (inconsistent counters) would wrap the unsigned
-        // difference into a huge number: clamp instead of printing garbage.
-        const uint64_t ramUsedBytes = (ram.freeBytes < ram.totalBytes)
-                                    ? (ram.totalBytes - ram.freeBytes) : 0ULL;
-        double ramUsedGb = static_cast<double>(ramUsedBytes) / (1024.0*1024*1024);
-        double ramTotGb  = static_cast<double>(ram.totalBytes) / (1024.0*1024*1024);
-        snprintf(tmp, sizeof(tmp), "%4.1f GB / %4.1f GB", ramUsedGb, ramTotGb);
         out += cDim + std::string(tmp) + cReset;
     }
 
