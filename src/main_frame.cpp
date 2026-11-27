@@ -652,7 +652,7 @@ void MainFrame::BuildViewMenu(wxMenuBar* menuBar, const std::map<std::string, bo
 	if (m_viewToggles.count("ram"))       addToggle("ram",       "System RAM");
 	if (m_viewToggles.count("cpu_power")) addToggle("cpu_power", "CPU Power");
 	if (m_viewToggles.count("cpu_temp"))  addToggle("cpu_temp",  "CPU Temp");
-	if (m_viewToggles.count("fan"))       addToggle("fan",       "Fan");
+	if (m_viewToggles.count("fan"))       addToggle("fan",       "CPU Fan");
 
 	const bool anyGpu = !m_gpuGroupToggles.empty();
 	if (anyGpu)
@@ -843,7 +843,7 @@ void MainFrame::EnsureCpuFanPanel(int fanRpm)
 	const auto itS = m_cfg.view_menu.find("fan");
 	m_cpuFanGraph->Show(itS == m_cfg.view_menu.end() ? true : itS->second);
 
-	AddViewToggleItem("fan", "Fan", "cpu_temp");
+	AddViewToggleItem("fan", "CPU Fan", "cpu_temp");
 
 	// No window resize: the row already existed, only its horizontal split
 	// changes, and the minimum height of the content is unchanged.
