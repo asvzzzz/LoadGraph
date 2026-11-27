@@ -334,7 +334,7 @@ static int ReadSuperIoFanRpm(uint16_t base, bool verbose);
 // a LibreHardwareMonitor instance started after LoadGraph fill the fan row.
 static constexpr int kWmiRetryTicks = 30;
 // Re-read period of the Super I/O fan counters in polling ticks.
-static constexpr int kSuperIoRefreshTicks = 5;
+static constexpr int kSuperIoRefreshTicks = 1;
 
 void CpuMonitor::Collect()
 {
@@ -446,7 +446,8 @@ void CpuMonitor::Collect()
 
     // --- Super I/O fan probe (WinRing0 I/O port access) --------------------
     // The chip is identified once per session; its tachometers are then
-    // re-read on a 5 s cadence because RPM is dynamic. Disabled by default -
+    // re-read every tick because RPM is dynamic and the chart samples at 1 s.
+    // Disabled by default -
     // direct port I/O can affect unknown LPC devices. Enable it in
     // loadgraph.cfg ("superio_fan": true) or from the View menu, which pushes
     // the request through MetricsSetSuperIoFanProbe().
@@ -813,11 +814,14 @@ static constexpr uint8_t  kNctBankReg     = 0x4E;
 static constexpr uint16_t kNctVendorIdHigh = 0x804F;
 static constexpr uint16_t kNctVendorIdLow  = 0x004F;
 static constexpr int      kNuvotonVendorId = 0x5CA3;
-// 13 bit fan tachometer counters of the NCT679x family: the high byte sits at
-// the register itself, the low 5 bits at register + 1 (bank 4). Fan 1 is the
-// CPU fan header on the reference design of this chip family.
-static constexpr uint16_t kNctFanCountRegs[] = { 0x4B0, 0x4B2, 0x4B4, 0x4B6,
-                                                 0x4B8, 0x4BA, 0x4CC };
+// 13 bit fan tachometer counters of the NCT679x family: 16 bit little endian
+// words - the LSB sits at the even address, the MSB one byte above. There is
+// no channel at 0x4CC; fan7 lives at 0x4CE. The map matches NCT6779_REG_FAN
+// of the Linux nct6775 driver, which the whole NCT6779D/6791D/6792D/6793D/
+// 6795D group uses. Fan 1 (0x4C0) is the CPU fan header on the reference
+// design of this chip family.
+static constexpr uint16_t kNctFanCountRegs[] = { 0x4C0, 0x4C2, 0x4C4, 0x4C6,
+                                                 0x4C8, 0x4CA, 0x4CE };
 // Counter bounds: a count at or above the maximum means the tachometer sees a
 // stopped fan, a count below the minimum cannot be turned into RPM. The RPM
 // bound rejects a stuck or unimplemented register, whose value would otherwise
@@ -1121,15 +1125,15 @@ static int NctReadByte(uint16_t base, uint16_t reg)
 }
 
 // Decodes the fan tachometers of the monitor window the way LibreHardwareMonitor
-// and the Linux nct6775 driver do. The 13 bit counter of a channel is built from
-// the byte at the channel register (its high part) and the low 5 bits of the
-// byte at the next address. A counter at or above the maximum means the
+// and the Linux nct6775 driver do. Each channel is a little endian 16 bit word
+// (LSB at the channel register, MSB one byte above); its 13 bit counter is
+// (MSB << 5) | (LSB & 0x1F). A counter at or above the maximum means the
 // tachometer sees a stopped fan, a counter below the minimum is too slow to be
-// converted; otherwise RPM is 1350000 / count. Channel 1 is the CPU fan header
-// on the reference design of this chip family, and it is the first entry of the
-// register table, so the first channel that reports a fan is used. Returns the
-// RPM, or -1 when no channel reports a tachometer. verbose logs every channel
-// so the sensor mapping can be checked in the log.
+// converted; otherwise RPM is 1350000 / count. Channel 1 (0x4C0) is the CPU fan
+// header on the reference design of this chip family, and it is the first entry
+// of the register table, so the first channel that reports a fan is used.
+// Returns the RPM, or -1 when no channel reports a tachometer. verbose logs
+// every channel so the sensor mapping can be checked in the log.
 static int ReadSuperIoFanRpm(uint16_t base, bool verbose)
 {
     static constexpr size_t kFanChannels =
@@ -1143,7 +1147,7 @@ static int ReadSuperIoFanRpm(uint16_t base, bool verbose)
         char dump[80];
         int off = 0;
         dump[0] = '\0';
-        for (unsigned int r = 0xB0; r <= 0xBF; ++r)
+        for (unsigned int r = 0xC0; r <= 0xCF; ++r)
         {
             if (off >= static_cast<int>(sizeof(dump)) - 4)
                 break;
@@ -1153,22 +1157,33 @@ static int ReadSuperIoFanRpm(uint16_t base, bool verbose)
             if (n <= 0) break;
             off += n;
         }
-        LOGI("Super I/O bank 4, registers 0xB0..0xBF: %s", dump);
+        LOGI("Super I/O bank 4, registers 0xC0..0xCF: %s", dump);
     }
 
     int rpm = -1;
+    // Once a channel is known to carry the CPU fan tachometer it stays the
+    // source for the whole (re)probe: a grabbed or stalled CPU fan must turn
+    // the chart N/A, not silently jump to a chassis fan on another channel.
+    // verbose marks the first read after (re)identification, so the lock is
+    // only ever taken from a freshly identified chip.
+    static int s_lockedChannel = -1;
+    if (verbose) s_lockedChannel = -1;
+
     for (size_t i = 0; i < kFanChannels; ++i)
     {
         const uint16_t reg = kNctFanCountRegs[i];
-        const int hi = NctReadByte(base, reg);
-        const int lo = NctReadByte(base, static_cast<uint16_t>(reg + 1));
-        if (hi < 0 || lo < 0)
+        // Little endian 16 bit word: LSB at reg, MSB at reg + 1.
+        const int lo = NctReadByte(base, reg);
+        const int hi = NctReadByte(base, static_cast<uint16_t>(reg + 1));
+        if (lo < 0 || hi < 0)
         {
             LOGI("Super I/O: tachometer register 0x%03X read failed",
                  static_cast<unsigned int>(reg));
             return -1;
         }
 
+        // 13 bit counter, exactly as the nct6775 driver's fan_from_reg13:
+        // (MSB << 5) | (LSB & 0x1F); a counter of 0x1FFF means no tachometer.
         const unsigned int count =
             (static_cast<unsigned int>(hi) << 5) |
             (static_cast<unsigned int>(lo) & 0x1Fu);
@@ -1183,8 +1198,21 @@ static int ReadSuperIoFanRpm(uint16_t base, bool verbose)
             LOGI("Super I/O fan%u: count=0x%04X rpm=%u",
                  static_cast<unsigned int>(i) + 1u, count, val);
 
-        if (val > 0 && rpm < 0)
+        if (s_lockedChannel < 0)
+        {
+            // First channel that reports a running fan becomes the CPU fan.
+            if (val > 0)
+            {
+                s_lockedChannel = static_cast<int>(i);
+                rpm = static_cast<int>(val);
+            }
+        }
+        else if (static_cast<int>(i) == s_lockedChannel)
+        {
+            // The locked channel reports even when stopped (val 0): the
+            // caller then shows N/A instead of another channel's RPM.
             rpm = static_cast<int>(val);
+        }
     }
     return rpm;
 }
