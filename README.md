@@ -282,8 +282,9 @@ locked while the probe runs; `1..7` forces `FAN1..FAN7` (registers `0x4C0..0x4CE
 AIO / water cooling the radiator fans are often driven by their own controller and their
 tachs never reach the board, so the automatically picked channel is then a pump or chassis
 tach. The `loadgraph.log` transition lines (`Super I/O fanN: X -> Y RPM`) name every
-channel that reacts while you touch a fan or load the CPU - use them to find the header,
-then pin it here.
+channel that reacts while you touch a fan or load the CPU - run `tools/identify_fans.ps1`
+(it starts the GUI and streams those lines with timestamps for a few minutes), unplug one
+connector at a time, see which fanN drops, then pin it here.
 
 ## Architecture
 
