@@ -33,6 +33,10 @@ struct GpuMetrics
     int         fanMaxRpm       = -1;    // Maximum fan speed in RPM, -1 means N/A
     double      powerWatts      = -1.0;  // Current GPU power draw in watts, -1.0 = N/A
     double      powerLimitWatts = -1.0;  // Maximum GPU power limit in watts, -1.0 = N/A
+    // CUDA device index as enumerated by the CUDA driver API - the numbering
+    // LM Studio / llama.cpp (cudaGetDeviceCount) uses. -1 when the card is
+    // not a CUDA device or the driver did not expose the mapping.
+    int         cudaIndex       = -1;
 };
 
 class AmdMonitor; // Forward declaration, defined in amd_monitor.h
@@ -171,6 +175,20 @@ private:
     /// published (replaced as a whole) only in Collect().
     void CollectNvml(std::vector<GpuMetrics>& out);
 #endif
+
+    // CUDA index labels. LM Studio / llama.cpp number NVIDIA GPUs by the
+    // cudaGetDeviceCount order of the CUDA runtime, which is the CUDA driver's
+    // own device enumeration - exposed directly by the driver through
+    // nvcuda.dll / libcuda.so.1 (CUDA driver API), no toolkit needed. That
+    // order is NOT the PCI/NVML order (the driver sorts by its own
+    // performance heuristic), so the indices must be read from the CUDA
+    // driver and matched to the NVML/NVAPI rows by device name.
+    struct CudaDev { std::string name; int index; };
+    std::vector<CudaDev> m_cudaDevs;
+    bool  m_cudaProbed = false;
+    void* m_hCuda      = nullptr;   // HMODULE (Windows) or dlopen handle (Linux)
+    void ProbeCudaDevices();
+    void ApplyCudaIndices(std::vector<GpuMetrics>& gpus);
 
     std::vector<GpuMetrics> m_metrics;
     bool                    m_available     = false; // NVAPI available (Win) or last probe result

@@ -345,11 +345,16 @@ static std::string BuildFrame(const CpuMetrics& cpu, const RamMetrics& ram,
         for (size_t i = 0; i < gpus.size(); ++i)
         {
             const GpuMetrics& g = gpus[i];
+            // "GPU N: <model> (CUDA<k>)" - k is the cudaGetDeviceCount order
+            // (LM Studio numbering); omitted for non-CUDA adapters.
+            std::string gpuLabel = SanitizeName(g.name);
+            if (g.cudaIndex >= 0)
+                gpuLabel += " (CUDA" + std::to_string(g.cudaIndex) + ")";
 #ifdef PLATFORM_WINDOWS
-            out += "\n\n" + cBold + AnsiColor(cfg.gpu_name_color.c_str()) + " --- GPU " + std::to_string(i) + ": " + SanitizeName(g.name) + " ---" + cReset;
+            out += "\n\n" + cBold + AnsiColor(cfg.gpu_name_color.c_str()) + " --- GPU " + std::to_string(i) + ": " + gpuLabel + " ---" + cReset;
 #else
             // Same layout as Windows: index + adapter name from NVML/ADL.
-            out += "\n\n" + cBold + cTitle + " --- GPU " + std::to_string(i) + ": " + SanitizeName(g.name) + " ---" + cReset;
+            out += "\n\n" + cBold + cTitle + " --- GPU " + std::to_string(i) + ": " + gpuLabel + " ---" + cReset;
 #endif
 
             if (g.loadPercent >= 0.0)
@@ -617,6 +622,7 @@ int main(int argc, char* argv[])
         {
             GpuMetrics gm{};
             gm.name            = gd.name;
+            gm.cudaIndex       = gd.cudaIndex;
             gm.loadPercent     = gd.loadPercent;
             gm.temperature     = gd.temperature;
             gm.vramTotalBytes  = gd.vramTotalBytes;
@@ -671,6 +677,7 @@ int main(int argc, char* argv[])
         {
             GpuMetrics gm{};
             gm.name            = gd.name;
+            gm.cudaIndex       = gd.cudaIndex;
             gm.loadPercent     = gd.loadPercent;
             gm.temperature     = gd.temperature;
             gm.vramTotalBytes  = gd.vramTotalBytes;

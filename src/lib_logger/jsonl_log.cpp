@@ -141,6 +141,7 @@ void JsonlLogSnapshot(const CpuData& cpu, const RamData& ram,
         json += "\"power\":" + Num(g.powerWatts) + ",";
         json += "\"vram_total\":" + Num(static_cast<double>(g.vramTotalBytes) / (1024.0*1024*1024)) + ",";
         json += "\"vram_used\":" + Num(static_cast<double>(g.vramUsedBytes) / (1024.0*1024*1024)) + ",";
+        json += "\"cuda_index\":" + std::to_string(g.cudaIndex) + ",";
         json += "\"type\":\"" + loadType + "\"}";
     }
 

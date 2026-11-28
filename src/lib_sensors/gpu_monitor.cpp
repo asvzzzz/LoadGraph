@@ -183,6 +183,11 @@ GpuMonitor::~GpuMonitor()
     m_amdMonitor = nullptr;
     FreeNvml();
     FreeNvApi();
+    if (m_hCuda)
+    {
+        FreeLibrary(static_cast<HMODULE>(m_hCuda));
+        m_hCuda = nullptr;
+    }
 }
 
 std::vector<GpuMetrics> GpuMonitor::GetMetrics()
@@ -229,8 +234,123 @@ void GpuMonitor::Collect()
                          std::make_move_iterator(amdMetrics.end()));
     }
 
+    // CUDA index labels: enumerate once through the CUDA driver API, then map
+    // the result onto the rows collected above. Done here, before the publish,
+    // so every reader (GUI/TTY/web/jsonl) sees the same labels.
+    if (!m_cudaProbed && !collected.empty())
+        ProbeCudaDevices();
+    ApplyCudaIndices(collected);
+
     std::lock_guard<std::mutex> lock(m_mutex);
     m_metrics.swap(collected);
+}
+
+// ============================================================================
+// CUDA driver enumeration. nvcuda.dll ships with the graphics driver, so no
+// CUDA toolkit is required; the device order it exposes is exactly the order
+// cudaGetDeviceCount (and therefore LM Studio / llama.cpp) uses. Machines
+// without the NVIDIA driver simply keep cudaIndex = -1 and the UI omits the
+// label.
+// ============================================================================
+void GpuMonitor::ProbeCudaDevices()
+{
+    m_cudaProbed = true;
+
+    if (!m_hCuda)
+    {
+        // System directory only (search-order hijack defense), plain fallback
+        // for OS builds that reject the flags (see LoadNvml).
+        m_hCuda = LoadLibraryExW(L"nvcuda.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!m_hCuda && GetLastError() == ERROR_INVALID_PARAMETER)
+            m_hCuda = LoadLibraryW(L"nvcuda.dll");
+    }
+    if (!m_hCuda)
+    {
+        LOGI("nvcuda.dll not found - CUDA index labels disabled.");
+        return;
+    }
+
+    // CUDA driver API, C ABI: CUcontext/CUdevice are plain ints in the
+    // 64-bit ABI, CUresult 0 means success.
+    typedef int (__cdecl* FnCuInit)(unsigned int);
+    typedef int (__cdecl* FnCuDeviceGetCount)(int*);
+    typedef int (__cdecl* FnCuDeviceGet)(int*, int);
+    typedef int (__cdecl* FnCuDeviceGetName)(char*, int, int);
+
+    const HMODULE h = static_cast<HMODULE>(m_hCuda);
+    const FnCuInit           cuInit           = reinterpret_cast<FnCuInit>(GetProcAddress(h, "cuInit"));
+    const FnCuDeviceGetCount cuDeviceGetCount = reinterpret_cast<FnCuDeviceGetCount>(GetProcAddress(h, "cuDeviceGetCount"));
+    const FnCuDeviceGet      cuDeviceGet      = reinterpret_cast<FnCuDeviceGet>(GetProcAddress(h, "cuDeviceGet"));
+    const FnCuDeviceGetName  cuDeviceGetName  = reinterpret_cast<FnCuDeviceGetName>(GetProcAddress(h, "cuDeviceGetName"));
+
+    if (!cuInit || !cuDeviceGetCount || !cuDeviceGet || !cuDeviceGetName)
+    {
+        LOGI("nvcuda.dll lacks cuInit/cuDevice* - CUDA index labels disabled.");
+        return;
+    }
+    if (cuInit(0) != 0)
+    {
+        LOGI("cuInit failed (CUDA driver not ready) - CUDA index labels disabled.");
+        return;
+    }
+
+    int count = 0;
+    if (cuDeviceGetCount(&count) != 0 || count <= 0)
+        return;
+    if (count > 64)
+        count = 64;                    // sanity cap, no real system has more
+
+    m_cudaDevs.reserve(static_cast<size_t>(count));
+    for (int j = 0; j < count; ++j)
+    {
+        int dev = -1;
+        if (cuDeviceGet(&dev, j) != 0)
+            continue;
+        char nm[128] = {};
+        if (cuDeviceGetName(nm, static_cast<int>(sizeof(nm)), dev) != 0)
+            continue;
+        m_cudaDevs.push_back(CudaDev{ nm, j });
+    }
+    LOGI("CUDA driver enumeration: %d device(s) in cudaGetDeviceCount order.",
+         static_cast<int>(m_cudaDevs.size()));
+}
+
+// Case-insensitive exact compare: the driver hands the same model string to
+// NVML, NVAPI and CUDA, so a name match is reliable.
+static bool NameEqualsNoCase(const std::string& a, const std::string& b)
+{
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i)
+    {
+        const unsigned char ca = static_cast<unsigned char>(a[i]);
+        const unsigned char cb = static_cast<unsigned char>(b[i]);
+        const char la = (ca >= 'A' && ca <= 'Z') ? static_cast<char>(ca + 32) : a[i];
+        const char lb = (cb >= 'A' && cb <= 'Z') ? static_cast<char>(cb + 32) : b[i];
+        if (la != lb) return false;
+    }
+    return true;
+}
+
+void GpuMonitor::ApplyCudaIndices(std::vector<GpuMetrics>& gpus)
+{
+    if (m_cudaDevs.empty())
+        return;
+
+    // Match by name; duplicates (two identical models) consume the CUDA
+    // entries in enumeration order - indistinguishable cards, best effort.
+    std::vector<bool> used(m_cudaDevs.size(), false);
+    for (GpuMetrics& g : gpus)
+    {
+        for (size_t k = 0; k < m_cudaDevs.size(); ++k)
+        {
+            if (!used[k] && NameEqualsNoCase(g.name, m_cudaDevs[k].name))
+            {
+                g.cudaIndex = m_cudaDevs[k].index;
+                used[k]      = true;
+                break;
+            }
+        }
+    }
 }
 
 void GpuMonitor::CollectNvApi(std::vector<GpuMetrics>& out)

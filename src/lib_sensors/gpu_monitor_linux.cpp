@@ -195,6 +195,11 @@ GpuMonitor::~GpuMonitor()
     delete m_amdMonitor;
     m_amdMonitor = nullptr;
     FreeNvml();
+    if (m_hCuda)
+    {
+        dlclose(m_hCuda);
+        m_hCuda = nullptr;
+    }
 }
 
 std::vector<GpuMetrics> GpuMonitor::GetMetrics()
@@ -249,8 +254,112 @@ void GpuMonitor::Collect()
                          std::make_move_iterator(nvidiaStub.end()));
     }
 
+    // CUDA index labels: enumerate once through the CUDA driver API, then map
+    // the result onto the rows collected above (same as the Windows side).
+    if (!m_cudaProbed && !collected.empty())
+        ProbeCudaDevices();
+    ApplyCudaIndices(collected);
+
     std::lock_guard<std::mutex> lock(m_mutex);
     m_metrics.swap(collected);
+}
+
+// ============================================================================
+// CUDA driver enumeration. libcuda.so.1 ships with the NVIDIA driver (WSL2
+// included); the order it exposes is exactly the cudaGetDeviceCount order
+// that llama.cpp / LM Studio uses. Without the driver libcuda is absent and
+// cudaIndex simply stays -1.
+// ============================================================================
+void GpuMonitor::ProbeCudaDevices()
+{
+    m_cudaProbed = true;
+
+    if (!m_hCuda)
+        m_hCuda = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
+    if (!m_hCuda)
+    {
+        LOGI("libcuda.so.1 not found - CUDA index labels disabled.");
+        return;
+    }
+
+    typedef int (*FnCuInit)(unsigned int);
+    typedef int (*FnCuDeviceGetCount)(int*);
+    typedef int (*FnCuDeviceGet)(int*, int);
+    typedef int (*FnCuDeviceGetName)(char*, int, int);
+
+    const FnCuInit           cuInit           = reinterpret_cast<FnCuInit>(dlsym(m_hCuda, "cuInit"));
+    const FnCuDeviceGetCount cuDeviceGetCount = reinterpret_cast<FnCuDeviceGetCount>(dlsym(m_hCuda, "cuDeviceGetCount"));
+    const FnCuDeviceGet      cuDeviceGet      = reinterpret_cast<FnCuDeviceGet>(dlsym(m_hCuda, "cuDeviceGet"));
+    const FnCuDeviceGetName  cuDeviceGetName  = reinterpret_cast<FnCuDeviceGetName>(dlsym(m_hCuda, "cuDeviceGetName"));
+
+    if (!cuInit || !cuDeviceGetCount || !cuDeviceGet || !cuDeviceGetName)
+    {
+        LOGI("libcuda lacks cuInit/cuDevice* - CUDA index labels disabled.");
+        return;
+    }
+    if (cuInit(0) != 0)
+    {
+        LOGI("cuInit failed (CUDA driver not ready) - CUDA index labels disabled.");
+        return;
+    }
+
+    int count = 0;
+    if (cuDeviceGetCount(&count) != 0 || count <= 0)
+        return;
+    if (count > 64)
+        count = 64;                    // sanity cap, no real system has more
+
+    m_cudaDevs.reserve(static_cast<size_t>(count));
+    for (int j = 0; j < count; ++j)
+    {
+        int dev = -1;
+        if (cuDeviceGet(&dev, j) != 0)
+            continue;
+        char nm[128] = {};
+        if (cuDeviceGetName(nm, static_cast<int>(sizeof(nm)), dev) != 0)
+            continue;
+        m_cudaDevs.push_back(CudaDev{ nm, j });
+    }
+    LOGI("CUDA driver enumeration: %d device(s) in cudaGetDeviceCount order.",
+         static_cast<int>(m_cudaDevs.size()));
+}
+
+// Case-insensitive exact compare: the driver hands the same model string to
+// NVML and CUDA, so a name match is reliable.
+static bool NameEqualsNoCase(const std::string& a, const std::string& b)
+{
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i)
+    {
+        const unsigned char ca = static_cast<unsigned char>(a[i]);
+        const unsigned char cb = static_cast<unsigned char>(b[i]);
+        const char la = (ca >= 'A' && ca <= 'Z') ? static_cast<char>(ca + 32) : a[i];
+        const char lb = (cb >= 'A' && cb <= 'Z') ? static_cast<char>(cb + 32) : b[i];
+        if (la != lb) return false;
+    }
+    return true;
+}
+
+void GpuMonitor::ApplyCudaIndices(std::vector<GpuMetrics>& gpus)
+{
+    if (m_cudaDevs.empty())
+        return;
+
+    // Match by name; duplicates (two identical models) consume the CUDA
+    // entries in enumeration order - indistinguishable cards, best effort.
+    std::vector<bool> used(m_cudaDevs.size(), false);
+    for (GpuMetrics& g : gpus)
+    {
+        for (size_t k = 0; k < m_cudaDevs.size(); ++k)
+        {
+            if (!used[k] && NameEqualsNoCase(g.name, m_cudaDevs[k].name))
+            {
+                g.cudaIndex = m_cudaDevs[k].index;
+                used[k]      = true;
+                break;
+            }
+        }
+    }
 }
 
 // Dynamically load libnvidia-ml.so and resolve entry points.

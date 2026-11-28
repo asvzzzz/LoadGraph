@@ -50,6 +50,9 @@ struct GpuData {
     int         fanMaxRpm       = -1;    // Reported fan maximum, -1 = unknown
     double      powerWatts      = -1.0;
     double      powerLimitWatts = -1.0;
+    // CUDA device index (LM Studio / llama.cpp numbering), -1 when unknown
+    // or the card is not a CUDA device.
+    int         cudaIndex       = -1;
 };
 
 // Initialize the metrics system (called once at app startup).

@@ -121,6 +121,7 @@ std::vector<GpuData> MetricsGetGpus()
         // The limit was never copied: the web power chart and the TTY power bar
         // always fell back to their hard coded maximum.
         d.powerLimitWatts = m.powerLimitWatts;
+        d.cudaIndex      = m.cudaIndex;
         out.push_back(d);
     }
     return out;

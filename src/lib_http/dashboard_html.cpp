@@ -337,13 +337,22 @@ function updateCpu(d) {
 }
 
 // -- GPU sections - preserve DOM, update in place --------------------------
-function getOrCreateGpuSec(i, name) {
+// Title text for one GPU row: GPU N plus the model name, and for NVIDIA
+// cards also the CUDA device index suffix CUDA<k> (the numbering LM Studio /
+// llama.cpp uses); absent when the card has no CUDA index.
+function gpuLabel(i, g) {
+  var s = 'GPU ' + i + ': ' + esc(g.name || '');
+  if (g.cuda_index !== undefined && g.cuda_index >= 0) s += ' (CUDA' + g.cuda_index + ')';
+  return s;
+}
+
+function getOrCreateGpuSec(i, labelHtml) {
   var div = document.getElementById('gpusec'+i);
   if (div) return div;
   div = document.createElement('div');
   div.className = 'gpu-section';
   div.id = 'gpusec'+i;
-  div.innerHTML = '<div class="gpu-title">GPU '+i+': '+esc(name)+'</div>';
+  div.innerHTML = '<div class="gpu-title">' + labelHtml + '</div>';
   document.getElementById('gpuSections').appendChild(div);
   return div;
 }
@@ -377,7 +386,7 @@ function updateGpu(d) {
 
   for (var i = 0; i < d.gpus.length; i++) {
     var g   = d.gpus[i];
-    var sec  = existing[i] || getOrCreateGpuSec(i, g.name);
+    var sec  = existing[i] || getOrCreateGpuSec(i, gpuLabel(i, g));
 
     // Keep title, rebuild chart rows.
     var title = sec.querySelector('.gpu-title');

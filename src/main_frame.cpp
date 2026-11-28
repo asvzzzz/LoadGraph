@@ -480,8 +480,13 @@ void MainFrame::BuildGpuSection(wxBoxSizer* container, wxWindow* parent)
 	{
 		const GpuData& gpu = gpus[i];
 
-		const wxString gpuTitle = wxString::Format("GPU %d: ", static_cast<int>(i))
+		// "GPU N: <model> (CUDA<idx>)" - the CUDA suffix matches the device
+		// numbering LM Studio / llama.cpp uses; omitted when the card is not
+		// a CUDA device or the driver did not expose the order.
+		wxString gpuTitle = wxString::Format("GPU %d: ", static_cast<int>(i))
 			+ wxString::FromUTF8(gpu.name.c_str());
+		if (gpu.cudaIndex >= 0)
+			gpuTitle += wxString::Format(" (CUDA%d)", gpu.cudaIndex);
 
 		// Title label as a direct child of the container (proportion=0, no stretch).
 		wxStaticText* gpuTitleLabel = new wxStaticText(parent, wxID_ANY, gpuTitle);
