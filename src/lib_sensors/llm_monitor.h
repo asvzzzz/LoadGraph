@@ -27,6 +27,11 @@ struct LlmServerMetrics
     int         nCtx          = -1;   // context size of the loaded model
     int         slotsBusy     = -1;   // busy llama.cpp slots, -1 = N/A
     int         slotsTotal    = -1;   // total llama.cpp slots, -1 = N/A
+    // Engine process named by the server itself (Strata's /api/monitor
+    // "engine.pid"): more precise than guessing from the port owner's tree.
+    // 0 = the server does not name it (attribution then falls back to the
+    // process tree and the vendor engine path match).
+    int         enginePid     = 0;
     // Process attribution ("how hard is THIS server hitting the GPU"): the
     // pid owning the LISTEN socket, its image path, and GPU numbers summed
     // over that pid's whole process tree via the GpuProcMonitor (Windows:

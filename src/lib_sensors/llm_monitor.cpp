@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <mutex>
 
 #ifdef PLATFORM_WINDOWS
@@ -45,6 +46,9 @@ static const long long kPidTtlMs   = 5000;
 #else
 static const long long kPidTtlMs   = 60000;
 #endif
+// A finished Strata monitor request entry still represents "the current
+// exchange" for this long; after that its rate is dropped (idle).
+static const long long kReqFreshMs = 10000;
 
 // ============================================================================
 // Small text helpers (Prometheus line scan, tolerant JSON lookup).
@@ -131,6 +135,49 @@ static bool JsonFindInt(const std::string& j, const char* key, long long& out,
     if (end == s) return false;
     out = v;
     return true;
+}
+
+// Same as JsonFindInt but for decimal numbers ("tps":61.9). strtod also
+// accepts "null"-like garbage never starting with a digit, so a missing or
+// non-numeric member simply fails to parse.
+static bool JsonFindDouble(const std::string& j, const char* key, double& out,
+                           size_t from = 0)
+{
+    const std::string pat = std::string("\"") + key + "\"";
+    size_t k = j.find(pat, from);
+    if (k == std::string::npos) return false;
+    k = j.find(':', k + pat.size());
+    if (k == std::string::npos) return false;
+    ++k;
+    while (k < j.size() && (j[k] == ' ' || j[k] == '\t')) ++k;
+    const char* s   = j.c_str() + k;
+    char*       end = nullptr;
+    const double v = strtod(s, &end);
+    if (end == s) return false;
+    out = v;
+    return true;
+}
+
+// "2026-11-29T13:12:34.575Z" -> epoch milliseconds UTC, 0 on malformed
+// input. Used for the freshness test of a Strata monitor request entry.
+static long long ParseIsoUtcMs(const std::string& s)
+{
+    int y = 0, mo = 0, d = 0, h = 0, mi = 0, sec = 0;
+    if (sscanf(s.c_str(), "%4d-%2d-%2dT%2d:%2d:%2d", &y, &mo, &d, &h, &mi, &sec) != 6)
+        return 0;
+    struct tm tv{};
+    tv.tm_year = y - 1900;
+    tv.tm_mon  = mo - 1;
+    tv.tm_mday = d;
+    tv.tm_hour = h;
+    tv.tm_min  = mi;
+    tv.tm_sec  = sec;
+#ifdef PLATFORM_WINDOWS
+    const time_t tt = _mkgmtime(&tv);
+#else
+    const time_t tt = timegm(&tv);
+#endif
+    return (tt == static_cast<time_t>(-1)) ? 0 : static_cast<long long>(tt) * 1000;
 }
 
 // Non-overlapping occurrence count of a literal fragment.
@@ -250,10 +297,16 @@ void LlmMonitor::Collect()
             st.tree.clear();
             st.engines.clear();
             if (st.pid > 0) st.tree = ProcessTree(st.pid);
-            // Strata's CUDA engines run under an unrelated launcher, not
-            // under the node.exe that owns the API port: match them by
-            // image path so the GPU attribution still lands here.
-            if (st.pid > 0 && st.info.kind == "strata")
+            // A server that names its engine process (Strata /api/monitor
+            // engine.pid) is attributed directly - exact, no guessing.
+            if (st.info.enginePid > 0 &&
+                std::find(st.tree.begin(), st.tree.end(), st.info.enginePid) == st.tree.end())
+                st.tree.push_back(st.info.enginePid);
+            // Strata's CUDA engines can run under an unrelated launcher,
+            // not under the node.exe that owns the API port: when the host
+            // does not name the pid, match the engines by image path so the
+            // GPU attribution still lands here.
+            if (st.pid > 0 && st.info.kind == "strata" && st.info.enginePid <= 0)
             {
                 st.engines = FindEngineProcesses("strata", "components/engine");
                 for (const int p : st.engines)
@@ -317,22 +370,35 @@ void LlmMonitor::Collect()
             if (gpuSum >= 0.0) row.gpuPct = gpuSum;
             if (vramSum >= 0)  row.vramBytes = static_cast<int64_t>(vramSum);
             // A proxy-fronted server (Strata's node.exe) never touches the
-            // GPU itself: display the engine process with the largest VRAM
-            // charge instead, that is the process the numbers belong to.
-            if (!st.engines.empty() && row.gpuPct >= 0.0)
+            // GPU itself: display the engine process instead, that is the
+            // process the numbers belong to. Prefer the pid the server
+            // names; otherwise pick the vendor engine with the largest
+            // VRAM charge.
+            int show = 0;
+            if (row.gpuPct >= 0.0)
             {
-                int best = st.engines[0];
-                long long bestV = -1;
-                for (const int p : st.engines)
+                if (st.info.enginePid > 0)
                 {
-                    const auto it = gpu.find(p);
-                    const long long v =
-                        (it != gpu.end() && it->second.vramBytes >= 0)
-                            ? static_cast<long long>(it->second.vramBytes) : -1;
-                    if (v > bestV) { bestV = v; best = p; }
+                    show = st.info.enginePid;
                 }
-                row.pid      = best;
-                row.procName = GpuProcMonitor::ProcessName(best);
+                else if (!st.engines.empty())
+                {
+                    show = st.engines[0];
+                    long long bestV = -1;
+                    for (const int p : st.engines)
+                    {
+                        const auto it = gpu.find(p);
+                        const long long v =
+                            (it != gpu.end() && it->second.vramBytes >= 0)
+                                ? static_cast<long long>(it->second.vramBytes) : -1;
+                        if (v > bestV) { bestV = v; show = p; }
+                    }
+                }
+            }
+            if (show > 0)
+            {
+                row.pid      = show;
+                row.procName = GpuProcMonitor::ProcessName(show);
             }
         }
     }
@@ -950,9 +1016,7 @@ void LlmMonitor::ProbePort(int port, PortState& st)
     // 4. Strata: its web UI answers every unknown path (including /props)
     //    with index.html, so the branches above miss it. The OpenAI-style
     //    API sits on the same port behind a Bearer key, and its model list
-    //    carries an exact product tag ("owned_by":"strata"). No throughput
-    //    endpoint exists (private API on a second port returns 401), so
-    //    rates stay N/A and the GPU attribution carries the signal.
+    //    carries an exact product tag ("owned_by":"strata").
     if (!st.hadServer)
     {
         std::string body2;
@@ -967,6 +1031,73 @@ void LlmMonitor::ProbePort(int port, PortState& st)
                 m.model = idv;
             m.modelCount = JsonCount(body2, "\"object\":\"model\"");
             st.hadServer = true;
+
+            // The host's own live monitor (the endpoint its Monitor screen
+            // polls). Its request guard refuses browser pages from foreign
+            // origins; a plain loopback GET with no Origin/Sec-Fetch headers
+            // is treated like curl and answered. Real Strata builds (the
+            // open source Niko1221/Strata, app/host/server/monitor.mjs)
+            // expose: outputTps/promptTps gauges (live when the engine runs
+            // under the host's supervisor), context.maxTokens, engine.pid
+            // and a requests[] array whose newest entry carries the
+            // measured per-request tps/promptTps even for an externally
+            // started engine.
+            std::string mon;
+            if (HttpGet(port, "/api/monitor", mon) == 1 &&
+                mon.find("\"outputTps\"") != std::string::npos)
+            {
+                double v = 0.0;
+                if (JsonFindDouble(mon, "outputTps", v) && v > 0.0)
+                    m.genTokPerSec = v;
+                if (JsonFindDouble(mon, "promptTps", v) && v > 0.0)
+                    m.promptTokPerSec = v;
+                long long iv = 0;
+                if (JsonFindInt(mon, "maxTokens", iv) && iv > 0)
+                    m.nCtx = static_cast<int>(iv);
+                if (JsonFindInt(mon, "pid", iv) && iv > 0)
+                    m.enginePid = static_cast<int>(iv);
+
+                // Gauge empty (engine started outside the host supervisor):
+                // fall back to the newest requests[] entry - its tps is the
+                // measured speed of the current or last exchange. Accept an
+                // unfinished entry as live, a finished one only while it is
+                // fresh, so an old request does not freeze the rate.
+                if (m.genTokPerSec <= 0.0)
+                {
+                    const size_t rq = mon.find("\"requests\":[");
+                    const size_t ob = (rq == std::string::npos)
+                                          ? std::string::npos
+                                          : mon.find('{', rq);
+                    if (ob != std::string::npos)
+                    {
+                        std::string state, atv;
+                        JsonFindString(mon, "state", state, ob);
+                        JsonFindString(mon, "at", atv, ob);
+                        const long long atMs = ParseIsoUtcMs(atv);
+                        const long long nowWall =
+                            std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::system_clock::now().time_since_epoch())
+                                .count();
+                        const bool fresh =
+                            (state != "done") ||
+                            (atMs > 0 && nowWall - atMs <= kReqFreshMs);
+                        double t = 0.0;
+                        if (fresh && JsonFindDouble(mon, "tps", t, ob) && t > 0.0)
+                        {
+                            m.genTokPerSec = t;
+                            double pt = 0.0;
+                            if (JsonFindDouble(mon, "promptTps", pt, ob) && pt > 0.0)
+                                m.promptTokPerSec = pt;
+                        }
+                    }
+                }
+
+                // The endpoint answered, so "no current rate" is a measured
+                // idle (0), not an unknown (-1): the charts may flatline
+                // honestly instead of showing N/A.
+                if (m.genTokPerSec < 0.0)    m.genTokPerSec = 0.0;
+                if (m.promptTokPerSec < 0.0) m.promptTokPerSec = 0.0;
+            }
         }
     }
 
