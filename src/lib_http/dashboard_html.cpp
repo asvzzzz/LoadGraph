@@ -514,12 +514,12 @@ function llmRow(s) {
   var parts = [];
   parts.push('<span class="llm-name">' + esc(s.kind) + ' @' + s.port + '</span>');
   if (s.gen_tok_s >= 0)
-      parts.push('<span class="llm-metric">gen <b>' + s.gen_tok_s.toFixed(1) + '</b> tok/s</span>');
+      parts.push('<span class="llm-metric">gen <b>' + s.gen_tok_s.toFixed(1) + '</b> tps</span>');
   else
       parts.push('<span class="llm-metric">gen N/A' +
                  (s.kind === 'llama-server' ? ' (needs --metrics)' : '') + '</span>');
   if (s.prompt_tok_s > 0)
-      parts.push('<span class="llm-metric">prompt <b>' + s.prompt_tok_s.toFixed(0) + '</b> tok/s</span>');
+      parts.push('<span class="llm-metric">prompt <b>' + s.prompt_tok_s.toFixed(0) + '</b> tps</span>');
   else if (s.prompt_tok_s === 0)
       parts.push('<span class="llm-metric">prompt idle</span>');
   if (s.ctx >= 0) parts.push('<span class="llm-metric">ctx ' + s.ctx + '</span>');

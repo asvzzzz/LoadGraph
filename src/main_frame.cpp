@@ -617,6 +617,36 @@ void MainFrame::BuildGpuSection(wxBoxSizer* container, wxWindow* parent)
 	}
 }
 
+// Greedy word wrap of one logical LLM info line into physical lines that
+// fit availW pixels (measured with the label's own font). A word longer
+// than the width stays alone on its line - text is never silently
+// dropped, the window just has to be wide enough for it.
+static void WrapLlmLine(const wxString& line, wxClientDC& dc, int availW,
+                        wxArrayString& out)
+{
+	size_t pos = 0;
+	while (pos < line.Len())
+	{
+		size_t cut = pos;
+		size_t probe = pos;
+		while (probe < line.Len())
+		{
+			size_t sp = line.find(' ', probe);
+			if (sp == wxString::npos) sp = line.Len();
+			if (cut == pos || dc.GetTextExtent(line.Mid(pos, sp - pos)).x <= availW)
+			{
+				cut = sp;
+				probe = (sp < line.Len()) ? sp + 1 : sp;
+			}
+			else break;
+		}
+		out.Add(line.Mid(pos, cut - pos));
+		pos = cut;
+		while (pos < line.Len() && line[pos] == ' ') ++pos;
+	}
+	if (out.empty()) out.Add(wxString());
+}
+
 void MainFrame::BuildLlmSection(wxBoxSizer* container, wxWindow* parent)
 {
 	// Section header, same look as a GPU title strip but in the LLM color.
@@ -1081,7 +1111,7 @@ void MainFrame::OnTimer(wxTimerEvent&)
 			else if (l.promptTokPerSec >= 0.0)
 				info += " | prompt idle";
 			else if (l.kind != "llama-server")
-				info += " | tok/s not exposed";
+				info += " | tps not exposed";
 			if (l.pid > 0)
 			{
 				wxString base;
@@ -1106,17 +1136,53 @@ void MainFrame::OnTimer(wxTimerEvent&)
 		}
 		if (info.empty())
 			info = "no local servers detected (llm_ports in loadgraph.cfg)";
-		if (info != m_llmInfoShown)
+
+		// Long server lines are word-wrapped to the current panel width:
+		// a plain static label clips whatever exceeds its box, and the
+		// sizer keeps the PREVIOUS text's geometry unless the label is
+		// pinned to a measured pixel size (multi-line labels are not
+		// re-measured automatically on every platform).
+		const int parentW = m_llmInfoText->GetParent()
+		                    ? m_llmInfoText->GetParent()->GetClientSize().GetWidth()
+		                    : 0;
+		const int availW  = parentW - 10;   // wxLEFT|wxRIGHT border=5 each side
+		if (info != m_llmInfoRaw || availW != m_llmInfoWidth)
 		{
-			m_llmInfoText->SetLabel(info);
-			m_llmInfoShown = info;
-			// Pin the static text to its best size so the sizer reserves the
-			// right number of lines (multi-line labels are not re-measured
-			// automatically on every platform) before re-laying-out.
-			const wxSize bsz = m_llmInfoText->GetBestSize();
-			m_llmInfoText->SetMinSize(bsz);
-			m_llmInfoText->SetMaxSize(bsz);
-			if (m_content) m_content->Layout();
+			wxClientDC dc(m_llmInfoText);
+			dc.SetFont(m_llmInfoText->GetFont());
+			wxString shown;
+			int lines = 0, maxW = 0;
+			size_t p0 = 0;
+			while (p0 <= info.Len())
+			{
+				const size_t nl = info.find('\n', p0);
+				wxString logical = info.Mid(
+					p0, nl == wxString::npos ? wxString::npos : nl - p0);
+				logical.Trim(false);
+				wxArrayString phys;
+				WrapLlmLine(logical, dc, availW > 40 ? availW : 40, phys);
+				for (const wxString& ph : phys)
+				{
+					if (lines > 0) shown += "\n";
+					shown += ph;
+					++lines;
+					maxW = wxMax(maxW, dc.GetTextExtent(ph).x);
+				}
+				if (nl == wxString::npos) break;
+				p0 = nl + 1;
+			}
+			if (shown != m_llmInfoShown)
+			{
+				m_llmInfoShown = shown;
+				m_llmInfoText->SetLabel(shown);
+				const wxSize bsz(maxW + 2,
+				                 lines * dc.GetCharHeight() + 2);
+				m_llmInfoText->SetMinSize(bsz);
+				m_llmInfoText->SetMaxSize(bsz);
+				if (m_content) m_content->Layout();
+			}
+			m_llmInfoRaw   = info;
+			m_llmInfoWidth = availW;
 		}
 		if (m_llmTokGraph)
 		{

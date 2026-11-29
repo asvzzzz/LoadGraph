@@ -49,6 +49,11 @@ static const long long kPidTtlMs   = 60000;
 // A finished Strata monitor request entry still represents "the current
 // exchange" for this long; after that its rate is dropped (idle).
 static const long long kReqFreshMs   = 10000;
+// monitor.mjs initializes context.maxTokens to this built-in default and
+// only updates it when the host itself loaded the model; with an
+// externally started engine it stays a placeholder (see the ctx
+// precedence in ProbePort).
+static const int       kMonitorDefaultCtx = 32768;
 // Auto-discovery cadences: the loopback LISTEN set is re-enumerated every
 // 10 s (one tcp-table snapshot), vendor config keys re-read every 30 s.
 // The probe list is capped so a crowded dev machine cannot stall a sweep.
@@ -1459,8 +1464,11 @@ void LlmMonitor::ProbePort(int port, PortState& st)
                 // The monitor only knows the real context for engines the
                 // host supervises itself. For an externally started engine
                 // Collect() caches the --max-context flag from Strata's own
-                // on-disk launch records; fill it in here.
-                if (m.nCtx < 0 && st.cachedCtx > 0)
+                // on-disk launch records; it outranks the endpoint here:
+                // a value the staleness guard just rejected (-1), and the
+                // untouched built-in default, are both replaced by it.
+                if (st.cachedCtx > 0 && st.cachedCtx != m.nCtx &&
+                    (m.nCtx < 0 || m.nCtx == kMonitorDefaultCtx))
                     m.nCtx = st.cachedCtx;
 
                 // The endpoint answered, so "no current rate" is a measured

@@ -117,6 +117,10 @@ private:
     // Last text applied to m_llmInfoText; the label is only rewritten when
     // the text actually changes, so a steady state costs no UI work.
     wxString      m_llmInfoShown;
+    // Unwrapped source text (one logical line per server) and the panel
+    // width it was wrapped at; either changing forces a re-wrap.
+    wxString      m_llmInfoRaw;
+    int           m_llmInfoWidth = -1;
 
     // ---- GPU panels ----
     struct GpuPanelData
