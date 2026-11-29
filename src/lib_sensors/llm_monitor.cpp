@@ -48,7 +48,13 @@ static const long long kPidTtlMs   = 60000;
 #endif
 // A finished Strata monitor request entry still represents "the current
 // exchange" for this long; after that its rate is dropped (idle).
-static const long long kReqFreshMs = 10000;
+static const long long kReqFreshMs   = 10000;
+// Auto-discovery cadences: the loopback LISTEN set is re-enumerated every
+// 10 s (one tcp-table snapshot), vendor config keys re-read every 30 s.
+// The probe list is capped so a crowded dev machine cannot stall a sweep.
+static const long long kAutoPortsMs   = 10000;
+static const long long kAutoKeysMs    = 30000;
+static const size_t    kMaxProbePorts = 32;
 
 // ============================================================================
 // Small text helpers (Prometheus line scan, tolerant JSON lookup).
@@ -230,8 +236,10 @@ static std::string BaseName(const std::string& path)
 // LlmMonitor
 // ============================================================================
 
-LlmMonitor::LlmMonitor(std::vector<int> ports, std::string apiKey)
-    : m_ports(std::move(ports)), m_apiKey(std::move(apiKey))
+LlmMonitor::LlmMonitor(std::vector<int> ports, std::string apiKey,
+                       bool autoDiscover, int selfPort)
+    : m_ports(std::move(ports)), m_apiKey(std::move(apiKey)),
+      m_auto(autoDiscover), m_selfPort(selfPort)
 {
 #ifdef PLATFORM_WINDOWS
     WSADATA wsa{};
@@ -261,15 +269,40 @@ void LlmMonitor::Collect()
         std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
 
+    // Auto-discovery (llm_auto): fold every loopback LISTEN port into the
+    // probe list (servers like Strata move their API port between runs and
+    // record it nowhere), and refresh the per-port vendor key map.
+    if (m_auto)
+    {
+        if (m_autoPortsMs == 0 || nowMs - m_autoPortsMs >= kAutoPortsMs)
+        {
+            m_autoPortsMs = nowMs;
+            const std::vector<int> found = ListLoopbackListenPorts();
+            for (const int p : found)
+            {
+                if (p == m_selfPort) continue;
+                if (m_ports.size() >= kMaxProbePorts) break;
+                if (std::find(m_ports.begin(), m_ports.end(), p) == m_ports.end())
+                    m_ports.push_back(p);
+            }
+        }
+        RefreshAutoKeys(nowMs);
+    }
+
     for (const int port : m_ports)
     {
         PortState& st = m_state[port];
-        const long long ttl = st.hadServer ? kTtlLiveMs : kTtlDeadMs;
+        // Auth-walled ports (401) retry faster than dead ones: the vendor
+        // key map usually unlocks them within a couple of cycles, and the
+        // probe chain there is cheap (the server answers instantly).
+        const long long ttl = st.hadServer   ? kTtlLiveMs
+                            : st.sawAuthWall ? 5000
+                                             : kTtlDeadMs;
         if (st.lastProbeMs == 0 || nowMs - st.lastProbeMs >= ttl)
         {
             st.lastProbeMs = nowMs;
             ProbePort(port, st);
-            if (!st.hadServer)
+            if (!st.hadServer && !st.sawAuthWall)
             {
                 // Port went dead: drop the owner, a future server on the
                 // same port is a different process until proven otherwise.
@@ -284,8 +317,10 @@ void LlmMonitor::Collect()
         }
         // Owner refresh cadence: the Windows tcp table is one cheap call, so
         // re-check it whenever the port is probed; the Linux /proc scan only
-        // every 60 s.
-        if (st.hadServer && (st.pidMs == 0 || nowMs - st.pidMs >= kPidTtlMs))
+        // every 60 s. Auth-walled ports (401) are resolved too: the vendor
+        // key map needs the owner's install path to unlock them.
+        if ((st.hadServer || st.sawAuthWall) &&
+            (st.pidMs == 0 || nowMs - st.pidMs >= kPidTtlMs))
         {
             st.pidMs = nowMs;
             const int owner = FindListenOwner(port);
@@ -339,6 +374,31 @@ void LlmMonitor::Collect()
     std::sort(res.begin(), res.end(),
               [](const LlmServerMetrics& a, const LlmServerMetrics& b)
               { return a.port < b.port; });
+
+    // One row per server: Strata answers the same API on two listeners
+    // (a UI-proxy port and the raw API port), so the identical host can
+    // be detected twice. Two rows would double every summed chart and
+    // spam the TTY, so collapse rows sharing kind AND the same listener
+    // owner pid (model name as the fallback while pids are unresolved).
+    {
+        std::vector<LlmServerMetrics> uniq;
+        for (const LlmServerMetrics& row : res)
+        {
+            const int owner = m_state[row.port].pid;
+            bool dup = false;
+            for (const LlmServerMetrics& u : uniq)
+            {
+                if (u.kind != row.kind) continue;
+                const int uOwner = m_state[u.port].pid;
+                if (uOwner > 0 && uOwner == owner) { dup = true; break; }
+                if (uOwner == 0 && owner == 0 && !u.model.empty() &&
+                    u.model == row.model)
+                    { dup = true; break; }
+            }
+            if (!dup) uniq.push_back(row);
+        }
+        res.swap(uniq);
+    }
 
     // Attach the owner process and its GPU attribution to each server row.
     // Attribution covers the server's whole process tree: the port owner
@@ -746,9 +806,132 @@ int LlmMonitor::ReadStrataMaxContext(const std::vector<int>& enginePids)
     return 0;
 }
 
-int LlmMonitor::HttpGet(int port, const char* path, std::string& body)
+std::vector<int> LlmMonitor::ListLoopbackListenPorts()
+{
+    std::vector<int> out;
+#ifdef PLATFORM_WINDOWS
+    // IPv4 table only: loopback dev servers bind IPv4 or dual-stack, and
+    // the same table FindListenOwner uses (one snapshot, microseconds).
+    DWORD size = 0;
+    if (GetExtendedTcpTable(nullptr, &size, FALSE, AF_INET,
+                            TCP_TABLE_OWNER_PID_ALL, 0) != ERROR_INSUFFICIENT_BUFFER
+        || size == 0)
+        return out;
+    std::vector<char> buf(size);
+    if (GetExtendedTcpTable(buf.data(), &size, FALSE, AF_INET,
+                            TCP_TABLE_OWNER_PID_ALL, 0) != NO_ERROR)
+        return out;
+    const auto* tbl = reinterpret_cast<MIB_TCPTABLE_OWNER_PID*>(buf.data());
+    for (DWORD i = 0; i < tbl->dwNumEntries; ++i)
+    {
+        const MIB_TCPROW_OWNER_PID& row = tbl->table[i];
+        if (row.dwState != MIB_TCP_STATE_LISTEN) continue;
+        if (row.dwLocalAddr != 0 && row.dwLocalAddr != 0x0100007Fu) continue;
+        const int port =
+            static_cast<int>(htons(static_cast<unsigned short>(row.dwLocalPort)));
+        if (port < 1024) continue; // skip system services (RPC, SMB, ...)
+        if (std::find(out.begin(), out.end(), port) == out.end())
+            out.push_back(port);
+    }
+#else
+    const char* tables[2] = { "/proc/net/tcp", "/proc/net/tcp6" };
+    for (const char* table : tables)
+    {
+        FILE* f = fopen(table, "r");
+        if (!f) continue;
+        char line[1024];
+        if (fgets(line, sizeof(line), f) == nullptr) { fclose(f); continue; } // header
+        while (fgets(line, sizeof(line), f))
+        {
+            char local[80], stTok[8];
+            unsigned int portH = 0;
+            if (sscanf(line, " %*d: %79[0-9A-Fa-f]:%X %*s %7s",
+                       local, &portH, stTok) != 3)
+                continue;
+            if (strcmp(stTok, "0A") != 0) continue; // 0A = LISTEN
+            const size_t alen = strlen(local);
+            bool loopback = false;
+            if (alen == 8) // IPv4, little-endian hex words
+                loopback = (strcmp(local, "00000000") == 0) ||
+                           (local[6] == '7' && local[7] == 'F');
+            else if (alen == 32) // IPv6: "::", "::1", "::ffff:127.x.x.x"
+            {
+                static const char zeros[33] = "00000000000000000000000000000000";
+                loopback = (strcmp(local, zeros) == 0) ||
+                           (strcmp(local + 24, "01000000") == 0) ||
+                           (strcmp(local + 24, "0100007F") == 0);
+            }
+            const int port = static_cast<int>(portH);
+            if (!loopback || port < 1024) continue;
+            if (std::find(out.begin(), out.end(), port) == out.end())
+                out.push_back(port);
+        }
+        fclose(f);
+    }
+#endif
+    return out;
+}
+
+void LlmMonitor::RefreshAutoKeys(long long nowMs)
+{
+    if (m_autoKeysMs != 0 && nowMs - m_autoKeysMs < kAutoKeysMs) return;
+    m_autoKeysMs = nowMs;
+    m_autoKeys.clear();
+
+    const char* home =
+#ifdef PLATFORM_WINDOWS
+        getenv("USERPROFILE");
+#else
+        getenv("HOME");
+#endif
+    if (!home || !*home) return;
+    std::string base = home;
+    for (char& c : base) if (c == '\\') c = '/';
+    if (!base.empty() && base.back() != '/') base += '/';
+
+    // Strata: the public serving key (the app shows it to the user in its
+    // settings; loadgraph.cfg no longer needs a copy). Only this one value
+    // is read from the file; the per-instance private keys sitting beside
+    // it are never touched.
+    std::string body;
+    std::string strataKey;
+    if (ReadFileBounded(base + ".strata/data/state.json", body, 256 * 1024))
+    {
+        std::string k;
+        if (JsonFindString(body, "apiKey", k) && k.size() >= 8 && k.size() <= 256)
+        {
+            bool ok = true;
+            for (char c : k)
+                if (static_cast<unsigned char>(c) <= 0x20 || c == 0x7f) { ok = false; break; }
+            if (ok) strataKey = k;
+        }
+    }
+    if (strataKey.empty()) return;
+
+    // Map the key onto every probed port whose listener runs from the
+    // vendor's install tree (.../Programs/Strata/node/node.exe etc.).
+    for (const auto& kv : m_state)
+    {
+        if (kv.second.pid <= 0) continue;
+        std::string path = kv.second.pidName;
+        for (char& c : path) if (c == '\\') c = '/';
+        if (CiContains(path, "/strata/"))
+            m_autoKeys.emplace_back(kv.first, strataKey);
+    }
+}
+
+std::string LlmMonitor::ApiKeyForPort(int port) const
+{
+    for (const auto& kv : m_autoKeys)
+        if (kv.first == port) return kv.second;
+    return std::string();
+}
+
+int LlmMonitor::HttpGet(int port, const char* path, std::string& body,
+                        int* httpStatus)
 {
     body.clear();
+    if (httpStatus) *httpStatus = 0;
 
 #ifdef PLATFORM_WINDOWS
     using SockT = SOCKET;
@@ -881,17 +1064,20 @@ int LlmMonitor::HttpGet(int port, const char* path, std::string& body)
         return 0;
     }
     std::string req(head, static_cast<size_t>(hlen));
-    if (!m_apiKey.empty())
+    // Manual global key wins; otherwise the per-port key discovered from
+    // the vendor's own config (llm_auto).
+    const std::string bearer = m_apiKey.empty() ? ApiKeyForPort(port) : m_apiKey;
+    if (!bearer.empty())
     {
         // The key length is capped by the config parser (128 chars); reject
         // anything with control characters so it cannot inject headers.
         bool keyOk = true;
-        for (char c : m_apiKey)
+        for (char c : bearer)
             if (static_cast<unsigned char>(c) <= 0x20 || c == 0x7f) { keyOk = false; break; }
         if (keyOk)
         {
             req += "Authorization: Bearer ";
-            req += m_apiKey;
+            req += bearer;
             req += "\r\n";
         }
     }
@@ -931,6 +1117,7 @@ int LlmMonitor::HttpGet(int port, const char* path, std::string& body)
             if (sep != std::string::npos)
             {
                 const std::string status(raw, 9, 3);
+                if (httpStatus) *httpStatus = atoi(status.c_str());
                 if (status == "200")
                 {
                     body.assign(raw, sep + 4, raw.size() - sep - 4);
@@ -962,6 +1149,7 @@ int LlmMonitor::HttpGet(int port, const char* path, std::string& body)
 void LlmMonitor::ProbePort(int port, PortState& st)
 {
     st.hadServer = false;
+    st.sawAuthWall = false;
 
     LlmServerMetrics m{};
     m.port = port;
@@ -1101,7 +1289,8 @@ void LlmMonitor::ProbePort(int port, PortState& st)
     if (!st.hadServer)
     {
         std::string body2;
-        if (HttpGet(port, "/v1/models", body2) == 1 &&
+        int mstatus = 0;
+        if (HttpGet(port, "/v1/models", body2, &mstatus) == 1 &&
             body2.find("\"owned_by\":\"strata\"") != std::string::npos)
         {
             m.kind = "strata";
@@ -1204,6 +1393,15 @@ void LlmMonitor::ProbePort(int port, PortState& st)
                 if (m.promptTokPerSec < 0.0) m.promptTokPerSec = 0.0;
             }
         }
+        else if (mstatus == 401)
+        {
+            // Auth wall: the public key sits in the vendor's own config
+            // file. Collect() keeps resolving the listener owner for this
+            // port (sawAuthWall), RefreshAutoKeys maps the key by the
+            // owner's install path, and the next cycle probes with Bearer
+            // and classifies normally.
+            st.sawAuthWall = true;
+        }
     }
 
     m.alive = st.hadServer;
@@ -1236,9 +1434,12 @@ LlmMonitor* CreateLlmMonitor()
     }
 
     if (cfg.llm_ports.empty())
-        LOGI("LLM monitor: probing loopback ports 1234,8080,8081,9931,11434,5000,8000");
+        LOGI("LLM monitor: probing loopback ports 1234,8080,8081,9931,11434,5000,8000%s",
+             cfg.llm_auto ? " plus auto-discovered listeners" : "");
     else
-        LOGI("LLM monitor: probing default ports plus custom list '%s'",
-             cfg.llm_ports.c_str());
-    return new LlmMonitor(std::move(ports), cfg.llm_api_key);
+        LOGI("LLM monitor: probing default ports plus custom list '%s'%s",
+             cfg.llm_ports.c_str(),
+             cfg.llm_auto ? " plus auto-discovered listeners" : "");
+    return new LlmMonitor(std::move(ports), cfg.llm_api_key,
+                          cfg.llm_auto, cfg.http_port);
 }

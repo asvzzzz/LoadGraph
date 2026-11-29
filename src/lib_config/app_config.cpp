@@ -554,6 +554,10 @@ AppConfig LoadAppConfig()
             else if (v.size() <= 128)
                 cfg.llm_api_key = v;
         }
+        else if (key == "llm_auto")
+        {
+            ReadBoolLoose(p, cfg.llm_auto);
+        }
         else if (key == "window_x")
         {
             double v = 0.0;
@@ -748,6 +752,7 @@ void SaveAppConfig(const AppConfig& cfg)
     out += "  \"llm_enabled\": " + std::string(cfg.llm_enabled ? "true" : "false") + ",\n";
     out += "  \"llm_ports\": "   + EmitJsonString(cfg.llm_ports)   + ",\n";
     out += "  \"llm_api_key\": " + EmitJsonString(cfg.llm_api_key) + ",\n";
+    out += "  \"llm_auto\": " + std::string(cfg.llm_auto ? "true" : "false") + ",\n";
     out += "  \"log_file\": "    + std::string(cfg.log_file     ? "true"  : "false") + ",\n";
     out += "  \"superio_fan\": "  + std::string(cfg.superio_fan  ? "true"  : "false") + ",\n";
     out += "  \"superio_fan_channel\": " + EmitJsonNumber((double)cfg.superio_fan_channel) + ",\n";

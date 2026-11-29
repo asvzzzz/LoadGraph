@@ -51,13 +51,26 @@ struct LlmServerMetrics
 //   GET /api/ps                -> Ollama
 //   GET /api/v1/models,
 //       /api/v0/models         -> LM Studio
+//   GET /v1/models + /api/monitor -> Strata host
 // Live servers are refreshed every 3 s, dead ports are retried every 30 s, so
 // an idle machine spends a handful of connect attempts per minute (<1 ms each
 // on loopback). One HTTP GET blocks at most ~0.4 s (socket timeouts).
+//
+// autoDiscover (config "llm_auto", default on) removes the need to keep
+// loadgraph.cfg in sync with what the user runs:
+//   - ports: every process LISTENing on a loopback/wildcard socket above
+//     port 1023 becomes a probe candidate (the OS tcp table knows them all;
+//     Strata's API port moves between runs and is not recorded anywhere).
+//   - api key: when no manual llm_api_key is set, the vendor's own config
+//     file is consulted (~/.strata/data/state.json, serving.apiKey). The
+//     key is only ever sent as Bearer to the same loopback port it was
+//     read for and never written to logs.
+// Manual llm_ports / llm_api_key stay as additive overrides.
 class LlmMonitor : public MetricsCollector
 {
 public:
-    LlmMonitor(std::vector<int> ports, std::string apiKey);
+    LlmMonitor(std::vector<int> ports, std::string apiKey,
+               bool autoDiscover = false, int selfPort = 0);
     ~LlmMonitor() override;
 
     // Current servers (thread-safe copy). Empty while nothing answers.
@@ -94,14 +107,22 @@ private:
         // 0 = never read / not found.
         int                  cachedCtx = 0;
         long long            ctxMs     = 0;
+        // Set by ProbePort on the current cycle when the port answered
+        // HTTP 401: an auth wall. It keeps owner-pid resolution running
+        // for unidentified ports so the vendor key map can unlock them.
+        bool                 sawAuthWall = false;
     };
 
     // Plain HTTP/1.1 GET over TCP to 127.0.0.1:port (no TLS - all the probe
     // targets are loopback dev servers). Returns 1 on HTTP 200 (body filled,
     // capped), 0 on any other HTTP answer, and -1 when the TCP connect failed
     // (port closed - the caller then skips the rest of the probe chain since
-    // nothing listens there). Bearer auth is sent when configured.
-    int HttpGet(int port, const char* path, std::string& body);
+    // nothing listens there). Bearer auth is sent when configured (manual
+    // global key, or the auto-discovered per-port vendor key). When
+    // `httpStatus` is given, it receives the numeric HTTP status (0 when no
+    // status line arrived).
+    int HttpGet(int port, const char* path, std::string& body,
+                int* httpStatus = nullptr);
 
     // Runs the probe chain for one port and updates st (hadServer/info).
     void ProbePort(int port, PortState& st);
@@ -132,8 +153,27 @@ private:
     // read or logged. Returns 0 when no engine pid has the flag.
     static int ReadStrataMaxContext(const std::vector<int>& enginePids);
 
+    // Auto-discovery helpers (llm_auto).
+    // Every port with a LISTEN socket on a loopback or wildcard address,
+    // above 1023: the tcp tables the OS already maintains, so a server that
+    // moves its port between runs is found without any config.
+    static std::vector<int> ListLoopbackListenPorts();
+
+    // Vendor API keys read from the vendors' own local config files, keyed
+    // by the port they belong to: Strata's serving.apiKey (~/.strata/data/
+    // state.json) and its runtime records (runtime/app-*.json can name the
+    // host API port). A key is only ever sent as Bearer to its own port;
+    // nothing is logged.
+    void RefreshAutoKeys(long long nowMs);
+    std::string ApiKeyForPort(int port) const;
+
     std::vector<int>                     m_ports;
-    std::string                          m_apiKey;
+    std::string                          m_apiKey;   // manual global key
+    bool                                 m_auto      = false;
+    int                                  m_selfPort  = 0; // our own http server
+    std::vector<std::pair<int, std::string>> m_autoKeys;  // port -> vendor key
+    long long                            m_autoPortsMs = 0;
+    long long                            m_autoKeysMs  = 0;
     std::unordered_map<int, PortState>   m_state;
     // Per-process GPU attribution for the server pids (Windows WDDM
     // counters / Linux NVML lists). Owned by the collector thread only.

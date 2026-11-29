@@ -81,6 +81,12 @@ struct AppConfig
     // Optional Bearer token for servers that demand authentication (the
     // "API key" switch of an LM Studio server). Plaintext like http_pass.
     std::string llm_api_key;
+    // Auto-discovery (default on): every loopback LISTEN socket becomes a
+    // probe candidate (servers such as Strata move their API port between
+    // runs), and when llm_api_key is empty the key is read from the
+    // vendor's own config file (Strata: ~/.strata/data/state.json).
+    // llm_ports and llm_api_key stay as manual, additive overrides.
+    bool    llm_auto = true;
     // One time notice shown the first time the probe is switched on from the
     // View menu. Set to true once the user confirmed it, so the dialog does
     // not repeat on every start.
