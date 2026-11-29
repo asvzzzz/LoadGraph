@@ -24,6 +24,7 @@ struct AppConfig
     std::string gpu_fan_color    = "3154E1";
     std::string gpu_power_color  = "ffc107";
     std::string total_power_color = "ff5722";
+    std::string llm_color        = "03a9f4";  // LLM tokens/s charts
 
     // Background colors (hex without #).
     std::string page_bg_color    = "1a1a2e";
@@ -68,6 +69,18 @@ struct AppConfig
     // may land on the pump or a chassis tach; the transition log names every
     // channel that changes, and this key pins the intended one.
     int     superio_fan_channel = 0;
+    // Local LLM server monitor (tokens/s). The collector runs read-only GET
+    // probes against localhost only (llama.cpp /props + /metrics, Ollama
+    // /api/ps, LM Studio /api/v1|v0/models) - nothing is ever sent to remote
+    // hosts, and no inference endpoint is touched.
+    bool    llm_enabled = true;
+    // Ports to probe, comma separated ("1234,8080"). Empty means the built-in
+    // default list: 1234 (LM Studio), 8080/8081/9931 (llama.cpp server),
+    // 11434 (Ollama), 5000/8000 (vLLM / text-generation-webui style).
+    std::string llm_ports;
+    // Optional Bearer token for servers that demand authentication (the
+    // "API key" switch of an LM Studio server). Plaintext like http_pass.
+    std::string llm_api_key;
     // One time notice shown the first time the probe is switched on from the
     // View menu. Set to true once the user confirmed it, so the dialog does
     // not repeat on every start.

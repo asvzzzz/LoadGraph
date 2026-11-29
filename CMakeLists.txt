@@ -243,6 +243,8 @@ set(SENSORS_SOURCES
     src/lib_sensors/ram_monitor.cpp
     src/lib_sensors/storage_monitor.h
     src/lib_sensors/storage_monitor.cpp
+    src/lib_sensors/llm_monitor.h
+    src/lib_sensors/llm_monitor.cpp
     src/lib_sensors/power_table.h
     src/lib_sensors/power_table.cpp
     src/lib_sensors/metrics_api.h

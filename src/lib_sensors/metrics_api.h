@@ -18,6 +18,22 @@ struct StorageData {
     double      powerWatts   = -1.0;
 };
 
+// Local LLM inference server detected on loopback (llama.cpp / Ollama /
+// LM Studio). genTokPerSec / promptTokPerSec are real rates when the server
+// exposes them (llama.cpp started with --metrics); -1.0 means N/A. The other
+// fields describe what is loaded: model name, context, busy/total slots.
+struct LlmData {
+    std::string kind;                 // "llama-server" | "ollama" | "lmstudio"
+    int         port            = 0;
+    std::string model;                // first loaded model name
+    int         modelCount      = 0;
+    double      genTokPerSec    = -1.0;
+    double      promptTokPerSec = -1.0;
+    int         nCtx            = -1;
+    int         slotsBusy       = -1;
+    int         slotsTotal      = -1;
+};
+
 struct CpuData {
     double  loadPercent  = 0.0;
     double  temperature  = -1.0;
@@ -99,5 +115,13 @@ void MetricsSetSuperIoFanChannel(int channel);
 
 // Fetch current storage metrics. Thread-safe. Returns empty vector if none.
 std::vector<StorageData> MetricsGetStorage();
+
+// Fetch currently detected local LLM servers (llama.cpp / Ollama / LM Studio
+// on loopback). Thread-safe. Empty when nothing answers or the monitor is off.
+std::vector<LlmData> MetricsGetLlm();
+
+// True when the LLM monitor is active (enabled in loadgraph.cfg). Used by the
+// GUI to decide whether to build the LLM section at all.
+bool MetricsLlmEnabled();
 
 #endif // METRICS_API_H

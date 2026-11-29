@@ -534,6 +534,26 @@ AppConfig LoadAppConfig()
         {
             ReadBoolLoose(p, cfg.http_log);
         }
+        else if (key == "llm_enabled")
+        {
+            ReadBoolLoose(p, cfg.llm_enabled);
+        }
+        else if (key == "llm_ports")
+        {
+            // Comma separated loopback port list, length-capped.
+            std::string v;
+            if (!ReadJsonString(p, v)) SkipValue(p);
+            else if (v.size() <= 128)
+                cfg.llm_ports = v;
+        }
+        else if (key == "llm_api_key")
+        {
+            // Bearer token for authenticated LM Studio servers, length-capped.
+            std::string v;
+            if (!ReadJsonString(p, v)) SkipValue(p);
+            else if (v.size() <= 128)
+                cfg.llm_api_key = v;
+        }
         else if (key == "window_x")
         {
             double v = 0.0;
@@ -614,6 +634,7 @@ AppConfig LoadAppConfig()
                 else if (ck == "total_power")  cfg.total_power_color  = cv;
                 else if (ck == "cpu_name")     cfg.cpu_name_color     = cv;
                 else if (ck == "gpu_name")     cfg.gpu_name_color     = cv;
+                else if (ck == "llm")          cfg.llm_color          = cv;
             }
             if (abort) { p = objStart; SkipValue(p); }
             else if (*p == '}') ++p;
@@ -724,6 +745,9 @@ void SaveAppConfig(const AppConfig& cfg)
     out += "  \"http_pass\": "   + EmitJsonString(cfg.http_pass)   + ",\n";
     out += "  \"http_auth\": "   + std::string(cfg.http_auth ? "true" : "false") + ",\n";
     out += "  \"http_log\": "    + std::string(cfg.http_log  ? "true" : "false") + ",\n";
+    out += "  \"llm_enabled\": " + std::string(cfg.llm_enabled ? "true" : "false") + ",\n";
+    out += "  \"llm_ports\": "   + EmitJsonString(cfg.llm_ports)   + ",\n";
+    out += "  \"llm_api_key\": " + EmitJsonString(cfg.llm_api_key) + ",\n";
     out += "  \"log_file\": "    + std::string(cfg.log_file     ? "true"  : "false") + ",\n";
     out += "  \"superio_fan\": "  + std::string(cfg.superio_fan  ? "true"  : "false") + ",\n";
     out += "  \"superio_fan_channel\": " + EmitJsonNumber((double)cfg.superio_fan_channel) + ",\n";
@@ -744,7 +768,8 @@ void SaveAppConfig(const AppConfig& cfg)
     out += "    \"gpu_power\":    " + EmitJsonString(cfg.gpu_power_color)     + ",\n";
     out += "    \"total_power\":  " + EmitJsonString(cfg.total_power_color)   + ",\n";
     out += "    \"cpu_name\":     " + EmitJsonString(cfg.cpu_name_color)      + ",\n";
-    out += "    \"gpu_name\":     " + EmitJsonString(cfg.gpu_name_color)      + "\n";
+    out += "    \"gpu_name\":     " + EmitJsonString(cfg.gpu_name_color)      + ",\n";
+    out += "    \"llm\":          " + EmitJsonString(cfg.llm_color)           + "\n";
     out += "  },\n";
     out += "  \"backgrounds\": {\n";
     out += "    \"page\":       " + EmitJsonString(cfg.page_bg_color)       + ",\n";

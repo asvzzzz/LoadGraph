@@ -145,6 +145,33 @@ void JsonlLogSnapshot(const CpuData& cpu, const RamData& ram,
         json += "\"type\":\"" + loadType + "\"}";
     }
 
+    // Local LLM servers (tokens/s) - only when any is currently answering.
+    json += "],\"llm\":[";
+    const std::vector<LlmData> llms = MetricsGetLlm();
+    for (size_t i = 0; i < llms.size(); ++i)
+    {
+        const LlmData& l = llms[i];
+        if (i > 0) json += ",";
+        // Model names come from external servers: escape them the same way
+        // the HTTP endpoint does, a quote in a path must not break the line.
+        std::string modelEsc;
+        for (char c : l.model)
+        {
+            if (c == '"' || c == '\\') { modelEsc += '\\'; modelEsc += c; }
+            else if (static_cast<unsigned char>(c) < 0x20) modelEsc += ' ';
+            else modelEsc += c;
+        }
+        json += "{\"kind\":\"" + l.kind + "\",";
+        json += "\"port\":" + std::to_string(l.port) + ",";
+        json += "\"model\":\"" + modelEsc + "\",";
+        json += "\"models\":" + std::to_string(l.modelCount) + ",";
+        json += "\"gen\":" + Num(l.genTokPerSec) + ",";
+        json += "\"prompt\":" + Num(l.promptTokPerSec) + ",";
+        json += "\"ctx\":" + std::to_string(l.nCtx) + ",";
+        json += "\"slots_busy\":" + std::to_string(l.slotsBusy) + ",";
+        json += "\"slots_total\":" + std::to_string(l.slotsTotal) + "}";
+    }
+
     json += "]}";
 
     // Write to file: the first snapshot of this run truncates it, the rest

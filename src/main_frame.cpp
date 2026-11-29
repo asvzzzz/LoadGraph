@@ -340,6 +340,7 @@ void MainFrame::RealizeUI()
 	BuildCpuSection(contentS, m_content);
 	contentS->AddSpacer(5);
 	if (MetricsGpuAvailable()) BuildGpuSection(contentS, m_content);
+	if (MetricsLlmEnabled()) BuildLlmSection(contentS, m_content);
 	BuildTotalPowerRow(contentS, m_content);
 	contentS->AddSpacer(6);
 
@@ -616,6 +617,45 @@ void MainFrame::BuildGpuSection(wxBoxSizer* container, wxWindow* parent)
 	}
 }
 
+void MainFrame::BuildLlmSection(wxBoxSizer* container, wxWindow* parent)
+{
+	// Section header, same look as a GPU title strip but in the LLM color.
+	wxStaticText* llmTitle = new wxStaticText(parent, wxID_ANY, "LLM");
+	llmTitle->SetFont(
+		wxFont(wxFontInfo(wxSize(0, 13)).FaceName("Consolas").Bold()));
+	llmTitle->SetBackgroundColour(HexColor(m_cfg.section_bg_color));
+	llmTitle->SetForegroundColour(HexColor(m_cfg.llm_color));
+	m_customColoredLabels.push_back({ llmTitle, HexColor(m_cfg.llm_color) });
+	container->Add(llmTitle, 0, wxLEFT | wxRIGHT, 5);
+	container->AddSpacer(2);
+
+	// Multi-line status text, one row per detected server. Rewritten only when
+	// its content changes (see OnTimer), so an idle state costs no repaints.
+	m_llmInfoText = new wxStaticText(parent, wxID_ANY, "");
+	m_llmInfoText->SetFont(
+		wxFont(wxFontInfo(wxSize(0, 12)).FaceName("Consolas")));
+	m_llmInfoText->SetBackgroundColour(HexColor(m_cfg.section_bg_color));
+	m_llmInfoText->SetForegroundColour(HexColor(m_cfg.cpu_name_color));
+	container->Add(m_llmInfoText, 0, wxLEFT | wxRIGHT, 5);
+	container->AddSpacer(3);
+
+	// One chart for the summed generated tokens/s across all servers (usually
+	// there is only one). Auto Y scale so any model speed fills it sensibly.
+	m_llmTokGraph = new GraphPanel(parent, "Tokens/s", " t/s");
+	m_llmTokGraph->SetColor(HexColor(m_cfg.llm_color));
+	m_llmTokGraph->SetBgColor(HexColor(m_cfg.chart_bg_color));
+	container->Add(m_llmTokGraph, 1, wxEXPAND | wxLEFT | wxRIGHT, 5);
+
+	m_llmTokGraph->Hide();   // shown by OnTimer once a server reports a rate
+
+	// One View checkbox ("llm") controls the chart; the header and the one
+	// info line stay (they are plain text, like a section title).
+	m_viewToggles["llm"] = m_llmTokGraph;
+
+	// Gap after the section so its bottom border line is not covered.
+	container->AddSpacer(5);
+}
+
 void MainFrame::BuildTotalPowerRow(wxBoxSizer* container, wxWindow* parent)
 {
 	// Fixed 0..1000 W range.
@@ -670,10 +710,13 @@ void MainFrame::BuildViewMenu(wxMenuBar* menuBar, const std::map<std::string, bo
 		addToggle("gpu_power", "GPU Power");
 	}
 
-	if (m_viewToggles.count("Total Power"))
+	if (m_viewToggles.count("llm") || m_viewToggles.count("Total Power"))
 	{
 		vm->AppendSeparator();
-		addToggle("Total Power", "Total Power");
+		if (m_viewToggles.count("llm"))
+			addToggle("llm", "LLM Tokens/s");
+		if (m_viewToggles.count("Total Power"))
+			addToggle("Total Power", "Total Power");
 	}
 
 #ifdef PLATFORM_WINDOWS
@@ -989,6 +1032,77 @@ void MainFrame::OnTimer(wxTimerEvent&)
 		if (s.powerWatts > 0.0) totalWatts += s.powerWatts;
 	}
 
+	// LLM servers: rebuild the info line (only when the text actually
+	// changed) and feed the summed generated tokens/s into the chart. The
+	// chart appears the first time any server reports a rate and stays,
+	// tracking idle (0 t/s) afterwards.
+	if (m_llmInfoText)
+	{
+		const std::vector<LlmData> llms = MetricsGetLlm();
+		double sumGen = 0.0;
+		bool   anyRate = false;
+		wxString info;
+		for (const auto& l : llms)
+		{
+			if (l.genTokPerSec >= 0.0) { sumGen += l.genTokPerSec; anyRate = true; }
+			if (!info.empty()) info += "\n";
+			info += wxString::FromUTF8(l.kind.c_str())
+			      + wxString::Format(" @%d", l.port);
+			if (!l.model.empty())
+				info += " | " + wxString::FromUTF8(l.model.c_str());
+			if (l.modelCount > 1)
+				info += wxString::Format(" +%d more", l.modelCount - 1);
+			if (l.nCtx >= 0)
+				info += wxString::Format(" | ctx %d", l.nCtx);
+			if (l.slotsTotal >= 0)
+				info += wxString::Format(" | slots %d/%d", l.slotsBusy, l.slotsTotal);
+			if (l.promptTokPerSec >= 0.0)
+				info += wxString::Format(" | prompt %.0f t/s", l.promptTokPerSec);
+			else if (l.kind != "llama-server")
+				info += " | tok/s not exposed";
+		}
+		if (info.empty())
+			info = "no local servers detected (llm_ports in loadgraph.cfg)";
+		if (info != m_llmInfoShown)
+		{
+			m_llmInfoText->SetLabel(info);
+			m_llmInfoShown = info;
+			// Pin the static text to its best size so the sizer reserves the
+			// right number of lines (multi-line labels are not re-measured
+			// automatically on every platform) before re-laying-out.
+			const wxSize bsz = m_llmInfoText->GetBestSize();
+			m_llmInfoText->SetMinSize(bsz);
+			m_llmInfoText->SetMaxSize(bsz);
+			if (m_content) m_content->Layout();
+		}
+		if (m_llmTokGraph)
+		{
+			if (anyRate)
+			{
+				if (!m_llmTokGraph->IsShown())
+				{
+					// Respect the View menu: show only when the user has not
+					// unchecked "LLM Tokens/s".
+					const auto itV = m_cfg.view_menu.find("llm");
+					const bool allowed =
+						(itV == m_cfg.view_menu.end()) ? true : itV->second;
+					if (allowed)
+					{
+						m_llmTokGraph->Show();
+						if (m_content) m_content->Layout();
+					}
+				}
+				m_llmTokGraph->AddPoint(sumGen);
+			}
+			else if (m_llmTokGraph->IsShown())
+			{
+				// Servers exist but none reports a rate (no --metrics): the
+				// chart tracks 0 so idle is visible, matching the web card.
+				m_llmTokGraph->AddPoint(0.0);
+			}
+		}
+	}
+
 	if (m_cpuPowerGraph && cpu.powerWatts > 0.0)
 		m_cpuPowerGraph->AddPoint(cpu.powerWatts);
 	if (m_totalPowerGraph)
@@ -1107,12 +1221,16 @@ void MainFrame::RefreshSectionBoxes()
 		wxWindow* w = si->GetWindow();
 		wxStaticText* st = w ? dynamic_cast<wxStaticText*>(w) : nullptr;
 		const bool isGpuTitle = (st != nullptr) && st->GetLabel().StartsWith("GPU ");
+		// The LLM header is the exact label "LLM" (info lines below it belong
+		// to the section, they start with the server kind instead).
+		const bool isLlmTitle = (st != nullptr) && (st->GetLabel() == "LLM");
 		const bool isTotalPower = (w != nullptr) && (w == m_totalPowerGraph);
 
-		if (isGpuTitle || isTotalPower)
+		if (isGpuTitle || isLlmTitle || isTotalPower)
 		{
 			Section s;
-			s.title = isTotalPower ? wxString("Total Power") : st->GetLabel();
+			s.title = isTotalPower ? wxString("Total Power")
+			          : (isLlmTitle ? wxString("LLM") : st->GetLabel());
 			sections.push_back(s);
 			cur = &sections.back();
 		}

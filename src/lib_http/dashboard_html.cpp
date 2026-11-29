@@ -44,6 +44,20 @@ static const char* kHtmlPageHead = R"(<!DOCTYPE html>
                  overflow: hidden; }
   #gpuSections:empty { display: none; }
 
+  /* LLM section: fixed-height text card (no stretching charts), so it does
+     not participate in the equal-chart-height solve in updateFlex(). Hidden
+     when it has no children (no local server found). */
+  #llmSection { flex: 0 0 auto; min-height: 0; display: none; }
+  #llmSection:empty { display: none; }
+  .llm-row { display: flex; flex-wrap: wrap; gap: 4px 14px; align-items: baseline;
+             font-size: 12px; color: #aaa; }
+  .llm-name { color: var(--c-llm, #03a9f4); font-weight: bold; font-size: 13px; }
+  .llm-metric { color: #e0e0e0; white-space: nowrap; }
+  .llm-metric b { color: var(--c-llm, #03a9f4); }
+  .llm-model { color: #9aa0b4; white-space: nowrap; overflow: hidden;
+               text-overflow: ellipsis; max-width: 100%; }
+  .llm-sep { flex-basis: 100%; height: 0; }
+
   /* Rows inside section also stretch by height. */
   .chart-row { display: flex; gap: 8px; flex: 1 1 0; min-height: 0; }
   .full-row  { flex: 1 1 0; min-height: 0;
@@ -68,7 +82,7 @@ static const char* kHtmlPageHead = R"(<!DOCTYPE html>
    @keyframes blinkWarn { 0%,100% { opacity:1; } 50% { opacity:0; } }
 
 </style>
-<script>window.__CFG={color:{cpuLoad:'%CPU_LOAD%',cpuTemp:'%CPU_TEMP%',cpuPower:'%CPU_POWER%',ram:'%RAM%',gpuLoad:'%GPU_LOAD%',gpuTemp:'%GPU_TEMP%',gpuVram:'%GPU_VRAM%',gpuFan:'%GPU_FAN%',gpuPower:'%GPU_POWER%',totalPower:'%TOTAL_POWER%'}};</script>
+<script>window.__CFG={color:{cpuLoad:'%CPU_LOAD%',cpuTemp:'%CPU_TEMP%',cpuPower:'%CPU_POWER%',ram:'%RAM%',gpuLoad:'%GPU_LOAD%',gpuTemp:'%GPU_TEMP%',gpuVram:'%GPU_VRAM%',gpuFan:'%GPU_FAN%',gpuPower:'%GPU_POWER%',totalPower:'%TOTAL_POWER%',llm:'%LLM%'}};</script>
 </head>)";
 // Split into several literals to avoid MSVC C2026 on large raw strings.
 static const char* kHtmlPageBody1 = R"(<body>
@@ -108,6 +122,9 @@ static const char* kHtmlPageBody1 = R"(<body>
 </div>
 
 <div id="gpuSections"></div>
+
+<!-- Local LLM servers (tokens/s) - text card, hidden when empty -->
+<div class="section" id="llmSection"></div>
 
 <!-- Total Power - section hides as a whole when no reading is available -->
 <div class="section" id="totalPowerSection" style="display:none">
@@ -485,6 +502,46 @@ static const char* kHtmlPageBody3 = R"(
   });
 }
 
+// -- LLM section - local inference servers (tokens/s) ---------------------
+// Text card only: llama.cpp with --metrics gives real tok/s gauges; Ollama
+// and LM Studio report the loaded model but no rate, which shows as N/A
+// rather than an invented number.
+function llmRow(s) {
+  var parts = [];
+  parts.push('<span class="llm-name">' + esc(s.kind) + ' @' + s.port + '</span>');
+  if (s.gen_tok_s >= 0)
+      parts.push('<span class="llm-metric">gen <b>' + s.gen_tok_s.toFixed(1) + '</b> tok/s</span>');
+  else
+      parts.push('<span class="llm-metric">gen N/A' +
+                 (s.kind === 'llama-server' ? ' (needs --metrics)' : '') + '</span>');
+  if (s.prompt_tok_s >= 0)
+      parts.push('<span class="llm-metric">prompt <b>' + s.prompt_tok_s.toFixed(0) + '</b> tok/s</span>');
+  if (s.ctx >= 0) parts.push('<span class="llm-metric">ctx ' + s.ctx + '</span>');
+  if (s.slots_total >= 0)
+      parts.push('<span class="llm-metric">slots ' + (s.slots_busy || 0) + '/' + s.slots_total + '</span>');
+  if (s.model) {
+      var mo = esc(s.model);
+      if (s.model_count > 1) mo += ' +' + (s.model_count - 1) + ' more';
+      parts.push('<span class="llm-model">' + mo + '</span>');
+  }
+  return '<div class="llm-row">' + parts.join('') + '</div>';
+}
+
+function updateLlm(d) {
+  var sec = document.getElementById('llmSection');
+  if (!sec) return;
+  var arr = d.llm || [];
+  if (arr.length === 0) { sec.style.display = 'none'; sec.innerHTML = ''; return; }
+  // Explicit 'flex': the stylesheet hides #llmSection via display:none, so
+  // clearing the inline value ('') would keep the CSS rule in effect.
+  sec.style.display = 'flex';
+  var html = '';
+  for (var i = 0; i < arr.length; i++) html += llmRow(arr[i]);
+  // Only touch the DOM when the text actually changed - rewriting every
+  // second would make selected text impossible to copy.
+  if (sec.innerHTML !== html) sec.innerHTML = html;
+}
+
 // -- Exact layout: every chart gets the SAME pixel height. The free height of
 // .content is described by  F = sum(rows_i*(label+H) + overhead_i) + gaps,
 // where overhead_i is what a section spends on everything that is not a chart
@@ -561,6 +618,13 @@ function updateFlex() {
     var totalRows = 0, fixed = 0;
     groups.forEach(function(gr) { totalRows += gr.rows; fixed += gr.oh; });
     fixed += cssNum(getComputedStyle(content).rowGap) * Math.max(0, groups.length - 1);
+
+    // The LLM card has a fixed height of its own; it consumes free space
+    // before the stretchable chart rows divide what is left.
+    var llmSec = document.getElementById('llmSection');
+    if (llmSec && llmSec.offsetParent !== null)
+        fixed += llmSec.offsetHeight + cssNum(getComputedStyle(content).rowGap);
+
     if (totalRows <= 0) return;
 
     // One common chart height: what is left after every label row, every
@@ -628,7 +692,7 @@ async function fetchMetrics() {
       return;
     }
     setConnLost(false);
-    updateCpu(d); updateGpu(d); updateFlex();
+    updateCpu(d); updateGpu(d); updateLlm(d); updateFlex();
   } catch (e) {
     console.error('fetchMetrics: network error:', e);
     setConnLost(true);
@@ -684,6 +748,7 @@ std::string RenderHtml(const char* head, const char* body, int port, const AppCo
         { "%GPU_FAN%",     SafeHtmlColor(cfg.gpu_fan_color,     def.gpu_fan_color)     },
         { "%GPU_POWER%",   SafeHtmlColor(cfg.gpu_power_color,   def.gpu_power_color)   },
         { "%TOTAL_POWER%", SafeHtmlColor(cfg.total_power_color, def.total_power_color) },
+        { "%LLM%",         SafeHtmlColor(cfg.llm_color,         def.llm_color)         },
     };
 
     std::string result;
@@ -692,7 +757,7 @@ std::string RenderHtml(const char* head, const char* body, int port, const AppCo
     while (*p)
     {
         bool matched = false;
-        for (int i = 0; i < 10; i++)
+        for (int i = 0; i < 11; i++)
         {
             size_t len = strlen(reps[i].from);
             if (strncmp(p, reps[i].from, len) == 0)

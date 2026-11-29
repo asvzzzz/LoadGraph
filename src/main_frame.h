@@ -62,6 +62,12 @@ private:
     // Build GPU section (dynamic per-GPU: load/temp row, vram/fan row, power row).
     void BuildGpuSection(wxBoxSizer* container, wxWindow* parent);
 
+    // Build the LLM section: a title, an info line (server kind/port, model,
+    // ctx, slots) and one Tokens/s chart. Servers appearing later only change
+    // the text and the points - the layout stays stable, like the CPU Fan row
+    // that also fills in when its sensor starts reporting.
+    void BuildLlmSection(wxBoxSizer* container, wxWindow* parent);
+
     // Build the total power row (CPU + all GPUs) at the bottom of the window.
     void BuildTotalPowerRow(wxBoxSizer* container, wxWindow* parent);
 
@@ -103,6 +109,13 @@ private:
 
     // ---- Uptime label ----
     wxStaticText* m_uptimeText = nullptr;
+
+    // ---- LLM section (local inference servers) ----
+    GraphPanel*   m_llmTokGraph  = nullptr;   // summed generated tokens/s
+    wxStaticText* m_llmInfoText  = nullptr;   // one line per detected server
+    // Last text applied to m_llmInfoText; the label is only rewritten when
+    // the text actually changes, so a steady state costs no UI work.
+    wxString      m_llmInfoShown;
 
     // ---- GPU panels ----
     struct GpuPanelData

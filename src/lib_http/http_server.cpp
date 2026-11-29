@@ -195,6 +195,28 @@ static std::string BuildJson()
         out += buf;
     }
 
+    // Local LLM servers (tokens/s); empty array when the monitor is off or
+    // nothing answers on the probed loopback ports.
+    out += "],\"llm\":[";
+    const auto llms = MetricsGetLlm();
+    for (size_t i = 0; i < llms.size(); ++i)
+    {
+        if (i > 0) out += ',';
+        const LlmData& l = llms[i];
+        out += "{\"kind\":\"";
+        out += JsonEscape(l.kind.c_str());
+        out += "\",\"model\":\"";
+        out += JsonEscape(l.model.c_str());
+        snprintf(buf, sizeof(buf),
+            "\",\"port\":%d,\"model_count\":%d,"
+            "\"gen_tok_s\":%.1f,\"prompt_tok_s\":%.1f,"
+            "\"ctx\":%d,\"slots_busy\":%d,\"slots_total\":%d}",
+            l.port, l.modelCount,
+            SafeDouble(l.genTokPerSec), SafeDouble(l.promptTokPerSec),
+            l.nCtx, l.slotsBusy, l.slotsTotal);
+        out += buf;
+    }
+
     out += "]}";
     return out;
 }

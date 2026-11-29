@@ -3,6 +3,7 @@
 #include "ram_monitor.h"
 #include "gpu_monitor.h"
 #include "storage_monitor.h"
+#include "llm_monitor.h"
 #include "app_config.h"
 #include <chrono>
 #include <thread>
@@ -17,6 +18,7 @@ static CpuMonitor*      s_cpu       = nullptr;
 static RamMonitor*      s_ram       = nullptr;
 static GpuMonitor*      s_gpu       = nullptr;
 static StorageMonitor*  s_storage   = nullptr;
+static LlmMonitor*      s_llm       = nullptr;
 
 bool MetricsInit()
 {
@@ -54,6 +56,12 @@ bool MetricsInit()
     s_storage = CreateStorageMonitor();
     if (s_storage) s_storage->Start();
 
+    // LLM monitor: loopback-only, created from the config; nullptr when
+    // llm_enabled is false. No CollectNow() at startup: the first probe runs
+    // on the polling thread so a slow listener cannot delay the window.
+    s_llm = CreateLlmMonitor();
+    if (s_llm) s_llm->Start();
+
     return true;
 }
 
@@ -67,6 +75,7 @@ void MetricsShutdown()
     if (s_ram)   { s_ram->Stop();   delete s_ram;   s_ram = nullptr; }
     if (s_gpu)   { s_gpu->Stop();   delete s_gpu;   s_gpu = nullptr; }
     if (s_storage) { s_storage->Stop(); delete s_storage; s_storage = nullptr; }
+    if (s_llm)     { s_llm->Stop();     delete s_llm;     s_llm = nullptr; }
 }
 
 void MetricsGetCpu(CpuData& out)
@@ -166,4 +175,32 @@ std::vector<StorageData> MetricsGetStorage()
     std::vector<StorageData> out;
     if (!s_storage) return out;
     return s_storage->GetMetrics();
+}
+
+std::vector<LlmData> MetricsGetLlm()
+{
+    std::vector<LlmData> out;
+    if (!s_llm) return out;
+    const std::vector<LlmServerMetrics> servers = s_llm->GetMetrics();
+    out.reserve(servers.size());
+    for (const auto& m : servers)
+    {
+        LlmData d{};
+        d.kind           = m.kind;
+        d.port           = m.port;
+        d.model          = m.model;
+        d.modelCount     = m.modelCount;
+        d.genTokPerSec   = m.genTokPerSec;
+        d.promptTokPerSec = m.promptTokPerSec;
+        d.nCtx           = m.nCtx;
+        d.slotsBusy      = m.slotsBusy;
+        d.slotsTotal     = m.slotsTotal;
+        out.push_back(std::move(d));
+    }
+    return out;
+}
+
+bool MetricsLlmEnabled()
+{
+    return s_llm != nullptr;
 }

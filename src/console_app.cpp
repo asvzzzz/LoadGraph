@@ -215,6 +215,7 @@ static std::string BuildFrame(const CpuMetrics& cpu, const RamMetrics& ram,
     const std::string cGpuVram = AnsiColor(cfg.gpu_vram_color.c_str());
     const std::string cGpuFan  = AnsiColor(cfg.gpu_fan_color.c_str());
     const std::string cGpuPwr  = AnsiColor(cfg.gpu_power_color.c_str());
+    const std::string cLlm     = AnsiColor(cfg.llm_color.c_str());
 #else
     const ConsoleColors& cc = GetConsoleColors();
     const std::string cReset   = cc.reset;
@@ -228,6 +229,7 @@ static std::string BuildFrame(const CpuMetrics& cpu, const RamMetrics& ram,
     const std::string cGpuVram = cc.gpu_vram.empty()? AnsiColor("aeb4e1") : cc.gpu_vram;
     const std::string cGpuFan  = cc.gpu_fan.empty() ? AnsiColor("3154e1") : cc.gpu_fan;
     const std::string cGpuPwr  = cc.gpu_power.empty()? AnsiColor("ffc107"): cc.gpu_power;
+    const std::string cLlm     = AnsiColor("03a9f4");
 #endif
 
 #ifdef PLATFORM_WINDOWS
@@ -408,6 +410,61 @@ static std::string BuildFrame(const CpuMetrics& cpu, const RamMetrics& ram,
                 out += "\n" + cGpuPwr + bar + " " + cReset;
                 snprintf(tmp, sizeof(tmp), "%5.1f W", g.powerWatts);
                 out += cGpuPwr + std::string(tmp) + cReset;
+            }
+        }
+    }
+
+    // LLM section - local inference servers found on loopback. Tokens/s are
+    // exact only when the server exposes them (llama.cpp --metrics); for
+    // Ollama / LM Studio only the loaded model is shown, never an estimate.
+    {
+        const std::vector<LlmData> llms = MetricsGetLlm();
+        for (const auto& l : llms)
+        {
+            std::string hdr = l.kind + " @" + std::to_string(l.port);
+            if (l.modelCount > 1)
+                hdr += " x" + std::to_string(l.modelCount);
+            out += "\n\n" + cBold + cLlm + " --- LLM: " + hdr + " ---" + cReset;
+
+            if (l.genTokPerSec >= 0.0)
+            {
+                // Bar scales against the fastest rate seen in this run so a
+                // 5 tok/s model and a 200 tok/s model both read sensibly.
+                static double s_llmPeak = 10.0;
+                if (l.genTokPerSec > s_llmPeak) s_llmPeak = l.genTokPerSec;
+                double gPct = l.genTokPerSec / s_llmPeak * 100.0;
+                const std::string bar = BuildProgress("Gen", gPct, barCols);
+                out += "\n" + cLlm + bar + " " + cReset;
+                snprintf(tmp, sizeof(tmp), "%7.1f t/s", l.genTokPerSec);
+                out += cLlm + std::string(tmp) + cReset;
+            }
+            else
+            {
+                out += "\n" + cDim + "    Gen      N/A (start llama-server with --metrics)";
+                if (l.kind != "llama-server")
+                    out += "\n" + cDim + "    prompt   N/A (no metrics endpoint)";
+            }
+
+            if (l.promptTokPerSec >= 0.0)
+            {
+                snprintf(tmp, sizeof(tmp), "%7.1f t/s", l.promptTokPerSec);
+                out += "\n" + cGpuVram + "    Prompt " + cReset + std::string(tmp);
+            }
+            if (l.nCtx >= 0)
+            {
+                snprintf(tmp, sizeof(tmp), "%d", l.nCtx);
+                out += "\n" + cGpuVram + "    Ctx    " + cReset + std::string(tmp);
+            }
+            if (l.slotsTotal >= 0)
+            {
+                snprintf(tmp, sizeof(tmp), "%d/%d", l.slotsBusy, l.slotsTotal);
+                out += "\n" + cGpuVram + "    Slots  " + cReset + std::string(tmp);
+            }
+            if (!l.model.empty())
+            {
+                // Trim a long model id to keep the frame narrow.
+                std::string m = (l.model.size() > 40) ? l.model.substr(0, 40) + "..." : l.model;
+                out += "\n" + cDim + "    Model  " + m + cReset;
             }
         }
     }
