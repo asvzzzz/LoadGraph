@@ -1275,7 +1275,7 @@ void LlmMonitor::ProbePort(int port, PortState& st)
 
         std::string body2;
         if (HttpGet(port, "/v1/models", body2) == 1)
-            m.modelCount = JsonCount(body2, "\"id\":");
+            m.modelCount = JsonCountKeyTrue(body2, "loaded");
 
         if (HttpGet(port, "/slots", body2) == 1)
         {
