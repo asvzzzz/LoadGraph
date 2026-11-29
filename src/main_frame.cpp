@@ -648,9 +648,23 @@ void MainFrame::BuildLlmSection(wxBoxSizer* container, wxWindow* parent)
 
 	m_llmTokGraph->Hide();   // shown by OnTimer once a server reports a rate
 
-	// One View checkbox ("llm") controls the chart; the header and the one
-	// info line stay (they are plain text, like a section title).
-	m_viewToggles["llm"] = m_llmTokGraph;
+	// Second chart: how hard the server processes hit the GPU, summed over
+	// the detected servers. For products that never expose tokens/s
+	// (Strata, Ollama, LM Studio) this is the LLM activity signal.
+	m_llmGpuGraph = new GraphPanel(parent, "LLM GPU", "%");
+	m_llmGpuGraph->SetYRange(0.0, 100.0);
+	m_llmGpuGraph->SetYMode(GraphYMode::Percent);
+	m_llmGpuGraph->SetColor(HexColor(m_cfg.gpu_load_color));
+	m_llmGpuGraph->SetBgColor(HexColor(m_cfg.chart_bg_color));
+	container->Add(m_llmGpuGraph, 1, wxEXPAND | wxLEFT | wxRIGHT, 5);
+
+	m_llmGpuGraph->Hide();   // shown by OnTimer once a server reports GPU %
+
+	// Two View checkboxes ("llm", "llm_gpu") control the two charts; the
+	// header and the info line stay (they are plain text, like a section
+	// title).
+	m_viewToggles["llm"]     = m_llmTokGraph;
+	m_viewToggles["llm_gpu"] = m_llmGpuGraph;
 
 	// Gap after the section so its bottom border line is not covered.
 	container->AddSpacer(5);
@@ -710,11 +724,14 @@ void MainFrame::BuildViewMenu(wxMenuBar* menuBar, const std::map<std::string, bo
 		addToggle("gpu_power", "GPU Power");
 	}
 
-	if (m_viewToggles.count("llm") || m_viewToggles.count("Total Power"))
+	if (m_viewToggles.count("llm") || m_viewToggles.count("llm_gpu") ||
+	    m_viewToggles.count("Total Power"))
 	{
 		vm->AppendSeparator();
 		if (m_viewToggles.count("llm"))
 			addToggle("llm", "LLM Tokens/s");
+		if (m_viewToggles.count("llm_gpu"))
+			addToggle("llm_gpu", "LLM GPU %");
 		if (m_viewToggles.count("Total Power"))
 			addToggle("Total Power", "Total Power");
 	}
@@ -1041,10 +1058,13 @@ void MainFrame::OnTimer(wxTimerEvent&)
 		const std::vector<LlmData> llms = MetricsGetLlm();
 		double sumGen = 0.0;
 		bool   anyRate = false;
+		double sumGpu = 0.0;
+		bool   anyGpu = false;
 		wxString info;
 		for (const auto& l : llms)
 		{
 			if (l.genTokPerSec >= 0.0) { sumGen += l.genTokPerSec; anyRate = true; }
+			if (l.gpuPct >= 0.0)       { sumGpu += l.gpuPct;       anyGpu  = true; }
 			if (!info.empty()) info += "\n";
 			info += wxString::FromUTF8(l.kind.c_str())
 			      + wxString::Format(" @%d", l.port);
@@ -1120,6 +1140,34 @@ void MainFrame::OnTimer(wxTimerEvent&)
 				// Servers exist but none reports a rate (no --metrics): the
 				// chart tracks 0 so idle is visible, matching the web card.
 				m_llmTokGraph->AddPoint(0.0);
+			}
+		}
+		if (m_llmGpuGraph)
+		{
+			if (anyGpu)
+			{
+				if (!m_llmGpuGraph->IsShown())
+				{
+					// Respect the View menu: show only when the user has not
+					// unchecked "LLM GPU %".
+					const auto itV = m_cfg.view_menu.find("llm_gpu");
+					const bool allowed =
+						(itV == m_cfg.view_menu.end()) ? true : itV->second;
+					if (allowed)
+					{
+						m_llmGpuGraph->Show();
+						if (m_content) m_content->Layout();
+					}
+				}
+				// Sum over servers of the Task-Manager-style per-process
+				// engine utilization; two servers sharing an adapter add up
+				// just like in Task Manager, so no artificial clamp.
+				m_llmGpuGraph->AddPoint(sumGpu);
+			}
+			else if (m_llmGpuGraph->IsShown())
+			{
+				// Attribution unavailable or servers gone: track idle.
+				m_llmGpuGraph->AddPoint(0.0);
 			}
 		}
 	}

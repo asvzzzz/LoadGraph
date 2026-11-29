@@ -112,6 +112,7 @@ private:
 
     // ---- LLM section (local inference servers) ----
     GraphPanel*   m_llmTokGraph  = nullptr;   // summed generated tokens/s
+    GraphPanel*   m_llmGpuGraph  = nullptr;   // summed LLM-process GPU %
     wxStaticText* m_llmInfoText  = nullptr;   // one line per detected server
     // Last text applied to m_llmInfoText; the label is only rewritten when
     // the text actually changes, so a steady state costs no UI work.

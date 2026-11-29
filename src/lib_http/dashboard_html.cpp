@@ -57,6 +57,9 @@ static const char* kHtmlPageHead = R"(<!DOCTYPE html>
   .llm-model { color: #9aa0b4; white-space: nowrap; overflow: hidden;
                text-overflow: ellipsis; max-width: 100%; }
   .llm-sep { flex-basis: 100%; height: 0; }
+  /* LLM GPU pulse: fixed height strip inside the text card, so the card
+     keeps its "fixed height" role in the equal-chart-height solve. */
+  #llmSection canvas.llm-gpu { flex: 0 0 44px; min-height: 44px; }
 
   /* Rows inside section also stretch by height. */
   .chart-row { display: flex; gap: 8px; flex: 1 1 0; min-height: 0; }
@@ -228,6 +231,7 @@ let tempChart     = makeChart('tempChart',      C.cpuTemp,   100);
 let powerChart    = null;
 let fanChart      = null;
 let totalPowerChart = null;
+let llmGpuChart   = null;   // summed LLM-process GPU % (fixed-height strip)
 
 const gpuCharts  = {};
 // Unit of each GPU fan chart ('rpm' or 'pct'), remembered between ticks so a
@@ -544,11 +548,29 @@ function updateLlm(d) {
   // Explicit 'flex': the stylesheet hides #llmSection via display:none, so
   // clearing the inline value ('') would keep the CSS rule in effect.
   sec.style.display = 'flex';
+
+  // Summed Task-Manager-style GPU utilization of the server process trees.
+  // Two servers sharing an adapter add up (they split its time slices), so
+  // the sum matches what Task Manager totals over those processes.
+  var gpuSum = -1;
+  for (var i = 0; i < arr.length; i++)
+      if (arr[i].gpu_percent >= 0) gpuSum = (gpuSum < 0 ? 0 : gpuSum) + arr[i].gpu_percent;
+
   var html = '';
   for (var i = 0; i < arr.length; i++) html += llmRow(arr[i]);
+  if (gpuSum >= 0)
+      html += '<canvas id="llmGpuChart" class="chart llm-gpu"></canvas>';
+
   // Only touch the DOM when the text actually changed - rewriting every
-  // second would make selected text impossible to copy.
+  // second would make selected text impossible to copy. A rewrite also
+  // replaces the canvas; makeChart re-attaches to the new element on the
+  // next push and redraws the full history, so nothing is lost.
   if (sec.innerHTML !== html) sec.innerHTML = html;
+
+  if (gpuSum >= 0) {
+      if (!llmGpuChart) llmGpuChart = makeChart('llmGpuChart', C.gpuLoad, 100);
+      llmGpuChart.push(gpuSum);
+  }
 }
 
 // -- Exact layout: every chart gets the SAME pixel height. The free height of
@@ -655,7 +677,8 @@ function redrawAll() {
     Object.keys(gpuCharts).forEach(function(k) {
         if (gpuCharts[k] && typeof gpuCharts[k].draw === 'function') gpuCharts[k].draw();
     });
-    [cpuChart, ramChart, tempChart, powerChart, fanChart, totalPowerChart]
+    [cpuChart, ramChart, tempChart, powerChart, fanChart, totalPowerChart,
+     llmGpuChart]
         .filter(function(c) { return c && typeof c.draw === 'function'; })
         .forEach(function(c) { c.draw(); });
 }
