@@ -1168,7 +1168,7 @@ void LlmMonitor::ProbePort(int port, PortState& st)
 
     // 1. llama.cpp server: GET /props is answered by default; the mutation
     //    flag --props only enables POST. Shape check on the JSON keys, not
-    //    on the exact text, mirrors what GPU Task Manager relies on.
+    //    on the exact text - the llama.cpp server's documented API shape.
     if (rc == 1 &&
         (body.find("model_path") != std::string::npos ||
          body.find("default_generation_settings") != std::string::npos))

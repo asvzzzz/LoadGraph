@@ -46,7 +46,8 @@ struct LlmServerMetrics
 };
 
 // Polls the configured localhost ports and classifies the responder by the
-// endpoint shapes (same probes GPU Task Manager uses):
+// endpoint shapes documented by each vendor (verified empirically on live
+// servers):
 //   GET /props                 -> llama.cpp server (llama-server)
 //   GET /api/ps                -> Ollama
 //   GET /api/v1/models,
