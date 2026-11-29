@@ -278,7 +278,14 @@ void GraphPanel::OnPaint(wxPaintEvent& /*evt*/)
             if (i == 0) line.MoveToPoint(x, y);
             else        line.AddLineToPoint(x, y);
         }
+        // wxGraphicsPenInfo is a wx 3.1+ API; the Ubuntu 22.04 wxGTK 3.0
+        // build only has wxGraphicsContext::CreatePen(const wxPen&).
+#if wxCHECK_VERSION(3, 1, 0)
         gc.SetPen(gc.CreatePen(wxGraphicsPenInfo(lineColor).Width(2.0)));
+#else
+        wxPen wide(lineColor, 2);
+        gc.SetPen(gc.CreatePen(wide));
+#endif
         gc.StrokePath(line);
     }
 }
