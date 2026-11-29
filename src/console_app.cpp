@@ -489,53 +489,23 @@ static std::string BuildFrame(const CpuMetrics& cpu, const RamMetrics& ram,
                 out += "\n" + cGpuLoad + gpuBar + " " + cReset;
                 snprintf(tmp, sizeof(tmp), "%6.1f%%", l.gpuPct);
                 out += cGpuLoad + std::string(tmp) + cReset;
-                if (l.vramBytes >= 0 || l.pid > 0 || !l.procName.empty())
+                if (l.vramBytes >= 0)
                 {
                     out += "\n" + cDim;
-                    if (l.vramBytes >= 0)
-                    {
-                        snprintf(tmp, sizeof(tmp), "    VRAM %5.1f GB",
-                                 static_cast<double>(l.vramBytes) / (1024.0*1024*1024));
-                        out += std::string(tmp);
-                    }
-                    if (l.pid > 0)
-                    {
-                        snprintf(tmp, sizeof(tmp), "  pid %d", l.pid);
-                        out += std::string(tmp);
-                    }
-                    if (!l.procName.empty())
-                    {
-                        const size_t sep = l.procName.find_last_of("/\\");
-                        const std::string base = (sep == std::string::npos)
-                            ? l.procName : l.procName.substr(sep + 1);
-                        out += " " + base;
-                    }
+                    snprintf(tmp, sizeof(tmp), "    VRAM %5.1f GB",
+                             static_cast<double>(l.vramBytes) / (1024.0*1024*1024));
+                    out += std::string(tmp);
                     out += cReset;
                 }
             }
-            else if (l.pid > 0 || l.vramBytes >= 0)
+            else if (l.vramBytes >= 0)
             {
                 // No utilization from this OS/source: keep the compact text
-                // line so VRAM and the pid are still visible.
+                // line so VRAM is still visible.
                 out += "\n" + cGpuLoad + "    GPU    " + cDim + "   N/A" + cReset;
-                if (l.vramBytes >= 0)
-                {
-                    snprintf(tmp, sizeof(tmp), "  VRAM %5.1f GB",
-                             static_cast<double>(l.vramBytes) / (1024.0*1024*1024));
-                    out += cDim + std::string(tmp) + cReset;
-                }
-                if (l.pid > 0)
-                {
-                    snprintf(tmp, sizeof(tmp), "  pid %d", l.pid);
-                    out += cDim + std::string(tmp) + cReset;
-                }
-                if (!l.procName.empty())
-                {
-                    const size_t sep = l.procName.find_last_of("/\\");
-                    const std::string base = (sep == std::string::npos)
-                        ? l.procName : l.procName.substr(sep + 1);
-                    out += cDim + " " + base + cReset;
-                }
+                snprintf(tmp, sizeof(tmp), "  VRAM %5.1f GB",
+                         static_cast<double>(l.vramBytes) / (1024.0*1024*1024));
+                out += cDim + std::string(tmp) + cReset;
             }
         }
     }

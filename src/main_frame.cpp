@@ -1088,13 +1088,28 @@ void MainFrame::OnTimer(wxTimerEvent&)
 		const std::vector<LlmData> llms = MetricsGetLlm();
 		double sumGen = 0.0;
 		bool   anyRate = false;
-		double sumGpu = 0.0;
-		bool   anyGpu = false;
+		// LLM GPU chart: merge the servers' per-adapter totals and read the
+		// busiest adapter, so the value stays on the 0..100 scale the chart
+		// is built for (a flat per-row sum showed 280% on a 3-adapter host
+		// when two servers worked on different GPUs).
+		std::map<std::string, double> gpuAd;
+		double flatGpu = -1.0;   // fallback for sources without per-adapter data
 		wxString info;
 		for (const auto& l : llms)
 		{
 			if (l.genTokPerSec >= 0.0) { sumGen += l.genTokPerSec; anyRate = true; }
-			if (l.gpuPct >= 0.0)       { sumGpu += l.gpuPct;       anyGpu  = true; }
+			if (l.gpuByAdapter.empty())
+			{
+				if (l.gpuPct >= 0.0)
+				{
+					if (flatGpu < 0.0) flatGpu = 0.0;
+					flatGpu += l.gpuPct;
+				}
+			}
+			else
+			{
+				for (const auto& a : l.gpuByAdapter) gpuAd[a.first] += a.second;
+			}
 			if (!info.empty()) info += "\n";
 			info += wxString::FromUTF8(l.kind.c_str())
 			      + wxString::Format(" @%d", l.port);
@@ -1112,28 +1127,16 @@ void MainFrame::OnTimer(wxTimerEvent&)
 				info += " | prompt idle";
 			else if (l.kind != "llama-server")
 				info += " | tps not exposed";
-			if (l.pid > 0)
-			{
-				wxString base;
-				if (!l.procName.empty())
-				{
-					// wx 3.0's FromUTF8 only takes const char*: materialize
-					// the base name copy first, the ternary would hand out
-					// a dangling std::string temporary otherwise.
-					std::string base8 = l.procName;
-					const size_t sep = base8.find_last_of("\\/");
-					if (sep != std::string::npos) base8.erase(0, sep + 1);
-					base = wxString::FromUTF8(base8.c_str());
-				}
-				info += wxString::Format(" | pid %d", l.pid);
-				if (!base.empty()) info += " (" + base + ")";
-			}
 			if (l.gpuPct >= 0.0)
 				info += wxString::Format(" | GPU %.0f%%", l.gpuPct);
 			if (l.vramBytes >= 0)
 				info += wxString::Format(" | VRAM %.1f GB",
 					static_cast<double>(l.vramBytes) / (1024.0 * 1024.0 * 1024.0));
 		}
+		double sumGpu = flatGpu;
+		for (const auto& a : gpuAd)
+			if (a.second > sumGpu) sumGpu = a.second;
+		const bool anyGpu = (sumGpu >= 0.0);
 		if (info.empty())
 			info = "no local servers detected (llm_ports in loadgraph.cfg)";
 

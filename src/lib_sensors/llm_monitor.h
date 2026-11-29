@@ -5,6 +5,7 @@
 #include "gpu_proc_monitor.h"
 
 #include <cstdint>
+#include <map>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -41,7 +42,16 @@ struct LlmServerMetrics
     // OS/source does not expose them.
     int         pid           = 0;    // 0 = unknown
     std::string procName;             // image path of pid, empty = unknown
-    double      gpuPct        = -1.0; // busiest-engine utilization, -1 = N/A
+    // GPU attribution scale: processes of the tree are summed PER ADAPTER
+    // (they share that adapter's engine time), and gpuPct is the BUSIEST
+    // adapter - the same 0..100 scale as the per-GPU Load charts. A flat
+    // sum across engines and adapters is what made one server read 110%
+    // and the summed chart 280% on a 3-adapter host. gpuByAdapter exposes
+    // the per-adapter totals (key: PDH "luid_.._phys_<n>" id) so a viewer
+    // that combines several servers can also merge per adapter instead of
+    // over 100. Empty on Linux (no per-process utilization source).
+    std::map<std::string, double> gpuByAdapter;
+    double      gpuPct        = -1.0; // busiest-adapter utilization, -1 = N/A
     int64_t     vramBytes     = -1;   // VRAM charged to pid, -1 = N/A
 };
 

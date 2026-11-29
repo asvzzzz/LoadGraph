@@ -444,10 +444,11 @@ void LlmMonitor::Collect()
     // Attach the owner process and its GPU attribution to each server row.
     // Attribution covers the server's whole process tree: the port owner
     // answers HTTP (often just node.exe or a supervisor), while the GPU
-    // work happens in an inference child. Utilizations of tree members
-    // are summed (different processes share an engine's time slices; on
-    // multi-GPU hosts the sum spans adapters, like a coarse Task Manager
-    // total), and so is the charged VRAM.
+    // work happens in an inference child. Per-process utilizations are
+    // merged per GPU adapter (sum over the tree) and the row is described
+    // by its busiest adapter - 0..100, like the per-GPU Load charts; the
+    // per-adapter map travels with the row for cross-server charts. The
+    // charged VRAM is summed over adapters (memory is per-chunk real).
     std::vector<int> pids;
     for (size_t i = 0; i < res.size(); ++i)
     {
@@ -464,17 +465,28 @@ void LlmMonitor::Collect()
         for (auto& row : res)
         {
             const PortState& st = m_state[row.port];
-            double gpuSum = -1.0;
             long long vramSum = -1;
+            // GPU: sum the tree's processes PER ADAPTER (they share an
+            // adapter's time), then describe the row by its BUSIEST
+            // adapter, keeping the 0..100 scale. A source without the
+            // per-adapter map (Linux) falls back to the flat sum.
+            std::map<std::string, double> perAd;
+            double flat = -1.0;
             for (const int p : st.tree)
             {
                 const auto it = gpu.find(p);
                 if (it == gpu.end()) continue;
-                // Fields the source does not expose on this OS stay -1.
-                if (it->second.gpuPct >= 0.0)
+                if (!it->second.byAdapter.empty())
                 {
-                    if (gpuSum < 0.0) gpuSum = 0.0;
-                    gpuSum += it->second.gpuPct;
+                    // A process can occupy several adapters at once (model
+                    // split across GPUs): it loads each of them separately.
+                    for (const auto& a : it->second.byAdapter)
+                        perAd[a.first] += a.second;
+                }
+                else if (it->second.gpuPct >= 0.0)
+                {
+                    if (flat < 0.0) flat = 0.0;
+                    flat += it->second.gpuPct;
                 }
                 if (it->second.vramBytes >= 0)
                 {
@@ -482,7 +494,16 @@ void LlmMonitor::Collect()
                     vramSum += static_cast<long long>(it->second.vramBytes);
                 }
             }
-            if (gpuSum >= 0.0) row.gpuPct = gpuSum;
+            if (!perAd.empty())
+            {
+                row.gpuByAdapter = std::move(perAd);
+                double best = -1.0;
+                for (const auto& a : row.gpuByAdapter)
+                    if (a.second > best) best = a.second;
+                row.gpuPct = best;
+            }
+            else if (flat >= 0.0)
+                row.gpuPct = flat;
             if (vramSum >= 0)  row.vramBytes = static_cast<int64_t>(vramSum);
             // A proxy-fronted server (Strata's node.exe) never touches the
             // GPU itself: display the engine process instead, that is the

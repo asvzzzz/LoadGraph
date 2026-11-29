@@ -7,6 +7,7 @@
 #include "platform.h"   // defines PLATFORM_WINDOWS / PLATFORM_LINUX and includes windows.h
 
 #include <cstdint>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -33,10 +34,13 @@ struct LlmData {
     int         slotsBusy       = -1;
     int         slotsTotal      = -1;
     // Process attribution of the server (who owns the port and how hard it
-    // hits the GPU): pid, image path, busiest-engine GPU %, VRAM charged to
-    // the process. -1/empty where the OS does not expose the value.
+    // hits the GPU): pid, image path, per-adapter GPU % (key: PDH adapter
+    // id; empty when the OS has no per-process utilization source), the
+    // busiest adapter as a 0..100 percent, VRAM charged summed over
+    // adapters. -1/empty where the OS does not expose the value.
     int         pid             = 0;
     std::string procName;
+    std::map<std::string, double> gpuByAdapter;
     double      gpuPct          = -1.0;
     int64_t     vramBytes       = -1;
 };

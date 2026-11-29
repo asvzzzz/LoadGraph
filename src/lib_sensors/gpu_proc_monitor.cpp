@@ -129,9 +129,26 @@ std::map<int, GpuProcInfo> GpuProcMonitor::Sample(const std::vector<int>& pids)
         const auto it = std::find(pids.begin(), pids.end(), pid);
         if (it == pids.end()) continue;
         GpuProcInfo& info = res[pid];
+        // NOCAP100 lets a busy engine read slightly over 100 (rate-counter
+        // deltas over uneven sampling windows); the honest ceiling of one
+        // adapter is 100.
+        double v = item.second;
+        if (v > 100.0) v = 100.0;
         // Task Manager semantics: busiest engine wins, engines are parallel.
-        if (info.gpuPct < 0.0 || item.second > info.gpuPct)
-            info.gpuPct = item.second;
+        if (info.gpuPct < 0.0 || v > info.gpuPct)
+            info.gpuPct = v;
+        // Keep the same value per adapter: the instance name carries
+        // "luid_<hi>_<lo>_phys_<n>" between the pid and the "_eng_" suffix,
+        // so engine objects of one adapter group under one key. Consumers
+        // aggregate process trees per key (never flat) to stay on 0..100.
+        const size_t ls = item.first.find("luid_");
+        if (ls == std::string::npos) continue;
+        size_t le = item.first.find("_eng_", ls);
+        if (le == std::string::npos) le = item.first.find("_engtype_", ls);
+        if (le == std::string::npos) continue;
+        const std::string key = item.first.substr(ls, le - ls);
+        double& cur = info.byAdapter[key];
+        if (v > cur) cur = v;
     }
     for (const auto& item : ReadCounter(m_local)) {
         int pid = 0; bool isEngine = false;

@@ -534,11 +534,6 @@ function llmRow(s) {
       if (s.model_count > 1) mo += ' +' + (s.model_count - 1) + ' more';
       parts.push('<span class="llm-model">' + mo + '</span>');
   }
-  if (s.pid > 0 || s.proc) {
-      var who = s.proc ? esc(String(s.proc).split(/[\\/]/).pop()) : '';
-      parts.push('<span class="llm-model">' + who +
-                 (s.pid > 0 ? (who ? ' ' : '') + 'pid ' + s.pid : '') + '</span>');
-  }
   return '<div class="llm-row">' + parts.join('') + '</div>';
 }
 
@@ -551,12 +546,24 @@ function updateLlm(d) {
   // clearing the inline value ('') would keep the CSS rule in effect.
   sec.style.display = 'flex';
 
-  // Summed Task-Manager-style GPU utilization of the server process trees.
-  // Two servers sharing an adapter add up (they split its time slices), so
-  // the sum matches what Task Manager totals over those processes.
-  var gpuSum = -1;
-  for (var i = 0; i < arr.length; i++)
-      if (arr[i].gpu_percent >= 0) gpuSum = (gpuSum < 0 ? 0 : gpuSum) + arr[i].gpu_percent;
+  // LLM GPU strip: merge the servers' per-adapter maps and read the busiest
+  // adapter, so the value stays on the 0..100 scale (a flat per-row sum of
+  // gpu_percent would show 280% when two servers work on different GPUs).
+  var gpuAd = {}, gpuFlat = -1, hasAd = false;
+  for (var i = 0; i < arr.length; i++) {
+      var ad = arr[i].gpu_ad;
+      if (ad) {
+          hasAd = true;
+          for (var k in ad) if (Object.prototype.hasOwnProperty.call(ad, k))
+              gpuAd[k] = (gpuAd[k] || 0) + ad[k];
+      } else if (arr[i].gpu_percent >= 0) {
+          gpuFlat = (gpuFlat < 0 ? 0 : gpuFlat) + arr[i].gpu_percent;
+      }
+  }
+  var gpuSum = gpuFlat;
+  if (hasAd)
+      for (var k in gpuAd) if (Object.prototype.hasOwnProperty.call(gpuAd, k))
+          if (gpuAd[k] > gpuSum) gpuSum = gpuAd[k];
 
   var html = '';
   for (var i = 0; i < arr.length; i++) html += llmRow(arr[i]);

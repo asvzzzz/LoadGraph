@@ -20,16 +20,24 @@
 //     the owning pid ("pid_<pid>_luid_..._engtype_3D"), so attribution works
 //     for every API routed through the graphics kernel - D3D, Vulkan and CUDA
 //     on GeForce/WDDM included - even where NVML shows per-process memory as
-//     N/A. Utilization follows Task Manager semantics: the busiest engine
-//     wins (engines run in parallel, summing them would exceed 100%).
+//     N/A. Utilization is kept per adapter: one adapter splits its work over
+//     several engine objects (eng_0, eng_1, ...), and summing them (or across
+//     several adapters) would exceed 100%, so the BUSIEST engine of the
+//     BUSIEST adapter describes one process, on the same 0..100 scale as the
+//     per-GPU Load charts.
 //
 //   Linux - NVML process lists (nvmlDeviceGet{Compute,Graphics}RunningDrivers)
 //     give pid + charged VRAM. The driver exposes no per-process utilization
 //     there, so gpuPct stays -1 (N/A) rather than an estimate.
 struct GpuProcInfo
 {
-    double   gpuPct    = -1.0; // busiest-engine utilization, -1 = N/A
+    double   gpuPct    = -1.0; // busiest engine on the busiest adapter, -1 = N/A
     int64_t  vramBytes = -1;   // VRAM charged to the process, -1 = N/A
+    // Per-adapter utilization (Windows only, empty on Linux): key = the
+    // "luid_<hi>_<lo>_phys_<n>" part of the PDH instance name, value = the
+    // process' busiest engine on that adapter. Tree/ server aggregation must
+    // sum per key and then read the busiest key, never the flat total.
+    std::map<std::string, double> byAdapter;
 };
 
 class GpuProcMonitor

@@ -198,6 +198,7 @@ std::vector<LlmData> MetricsGetLlm()
         d.pid            = m.pid;
         d.procName       = m.procName;
         d.gpuPct         = m.gpuPct;
+        d.gpuByAdapter   = m.gpuByAdapter;
         d.vramBytes      = m.vramBytes;
         out.push_back(std::move(d));
     }

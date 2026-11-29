@@ -218,7 +218,29 @@ static std::string BuildJson()
             l.pid, SafeDouble(l.gpuPct), (long long)l.vramBytes);
         out += buf;
         out += JsonEscape(l.procName.c_str());
-        out += "\"}";
+        out += "\"";
+        if (!l.gpuByAdapter.empty())
+        {
+            // Per-adapter utilization: "luid_<hi>_<lo>_phys_<n>" -> busy %.
+            // Lets the dashboard merge servers per adapter (the only way to
+            // stay on the 0..100 scale when two servers work on different
+            // GPUs). Keys are hex/digits from the PDH instance names, no
+            // escaping needed; values are capped at 100 per process.
+            out += ",\"gpu_ad\":{";
+            bool firstAd = true;
+            for (const auto& a : l.gpuByAdapter)
+            {
+                if (!firstAd) out += ',';
+                firstAd = false;
+                out += '"';
+                out += a.first;
+                out += "\":";
+                snprintf(buf, sizeof(buf), "%.1f", a.second);
+                out += buf;
+            }
+            out += '}';
+        }
+        out += "}";
     }
 
     out += "]}";
