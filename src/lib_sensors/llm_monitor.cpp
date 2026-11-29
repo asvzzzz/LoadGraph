@@ -1056,7 +1056,6 @@ void LlmMonitor::ProbePort(int port, PortState& st)
                     m.nCtx = static_cast<int>(iv);
                 if (JsonFindInt(mon, "pid", iv) && iv > 0)
                     m.enginePid = static_cast<int>(iv);
-
                 // Gauge empty (engine started outside the host supervisor):
                 // fall back to the newest requests[] entry - its tps is the
                 // measured speed of the current or last exchange. Accept an
@@ -1088,6 +1087,24 @@ void LlmMonitor::ProbePort(int port, PortState& st)
                             double pt = 0.0;
                             if (JsonFindDouble(mon, "promptTps", pt, ob) && pt > 0.0)
                                 m.promptTokPerSec = pt;
+                        }
+
+                        // Staleness guard for ctx: monitor.mjs starts
+                        // context.maxTokens at a built-in 32768 and only
+                        // updates it when the host itself loads a model;
+                        // with an externally started engine it is a stale
+                        // placeholder. A real window cannot be smaller than
+                        // what the server just accepted, so when the newest
+                        // request's tokensIn exceeds the reported maximum,
+                        // report the maximum as unknown (N/A) instead of
+                        // repeating a number the server's own history
+                        // contradicts.
+                        if (m.nCtx > 0)
+                        {
+                            long long tin = 0;
+                            if (JsonFindInt(mon, "tokensIn", tin, ob) &&
+                                tin > m.nCtx)
+                                m.nCtx = -1;
                         }
                     }
                 }
