@@ -241,6 +241,42 @@ LlmMonitor::LlmMonitor(std::vector<int> ports, std::string apiKey,
     : m_ports(std::move(ports)), m_apiKey(std::move(apiKey)),
       m_auto(autoDiscover), m_selfPort(selfPort)
 {
+    // Split llm_api_key into "PORT:KEY" entries and at most one bare
+    // global key, so several auth-protected vendors can be covered by
+    // one config line: "sk-global, 1234:sk-lm, 8888:sk-uns".
+    const std::string raw = m_apiKey;
+    m_apiKey.clear();
+    size_t pos = 0;
+    while (pos <= raw.size())
+    {
+        const size_t comma = raw.find(',', pos);
+        std::string tok = raw.substr(pos, comma == std::string::npos
+                                             ? std::string::npos : comma - pos);
+        const size_t a = tok.find_first_not_of(" \t");
+        const size_t b = tok.find_last_not_of(" \t");
+        tok = (a == std::string::npos) ? std::string() : tok.substr(a, b - a + 1);
+        const size_t colon = tok.find(':');
+        bool ported = false;
+        if (colon != std::string::npos && colon > 0 && colon + 1 < tok.size())
+        {
+            ported = true;
+            for (size_t i = 0; i < colon; ++i)
+                if (tok[i] < '0' || tok[i] > '9') { ported = false; break; }
+            if (ported)
+            {
+                const int p = atoi(tok.substr(0, colon).c_str());
+                if (p >= 1 && p <= 65535)
+                    m_manualKeys[p] = tok.substr(colon + 1);
+                else
+                    ported = false;
+            }
+        }
+        if (!ported && !tok.empty() && m_apiKey.empty())
+            m_apiKey = tok;
+        if (comma == std::string::npos) break;
+        pos = comma + 1;
+    }
+
 #ifdef PLATFORM_WINDOWS
     WSADATA wsa{};
     // The WinHTTP-free socket client below needs Winsock initialized; the
@@ -775,6 +811,21 @@ static long long FindArgValue(const std::string& json, const char* flag)
     return n;
 }
 
+// Home directory of the current user with forward slashes (the root the
+// vendors keep their config under), empty when the env does not say.
+static std::string HomeDir()
+{
+#ifdef PLATFORM_WINDOWS
+    const char* h = getenv("USERPROFILE");
+#else
+    const char* h = getenv("HOME");
+#endif
+    std::string out = h ? h : "";
+    for (char& c : out) if (c == '\\') c = '/';
+    while (!out.empty() && out.back() == '/') out.pop_back();
+    return out;
+}
+
 int LlmMonitor::ReadStrataMaxContext(const std::vector<int>& enginePids)
 {
     for (const int pid : enginePids)
@@ -1064,9 +1115,14 @@ int LlmMonitor::HttpGet(int port, const char* path, std::string& body,
         return 0;
     }
     std::string req(head, static_cast<size_t>(hlen));
-    // Manual global key wins; otherwise the per-port key discovered from
-    // the vendor's own config (llm_auto).
-    const std::string bearer = m_apiKey.empty() ? ApiKeyForPort(port) : m_apiKey;
+    // Bearer choice per port, in order: manual "PORT:KEY" entry, then the
+    // auto-discovered vendor key mapped to this port, then the manual
+    // global key. So a Strata key never spoils an LM Studio probe and
+    // several vendors can be authenticated at the same time.
+    std::string bearer = ApiKeyForPort(port);
+    const auto itMk = m_manualKeys.find(port);
+    if (itMk != m_manualKeys.end()) bearer = itMk->second;
+    if (bearer.empty()) bearer = m_apiKey;
     if (!bearer.empty())
     {
         // The key length is capped by the config parser (128 chars); reject
@@ -1110,7 +1166,9 @@ int LlmMonitor::HttpGet(int port, const char* path, std::string& body,
             if (raw.size() >= kHttpMaxBody) break;
         }
 
-        // Accept only HTTP/1.x 200 and strip the headers.
+        // Parse the HTTP/1.x status line. The body is handed back for ANY
+        // status: several vendors self-identify in their 401/404 payloads,
+        // and callers gate success on the rc==1 return (status 200) only.
         if (raw.compare(0, 7, "HTTP/1.") == 0)
         {
             const size_t sep = raw.find("\r\n\r\n");
@@ -1118,11 +1176,8 @@ int LlmMonitor::HttpGet(int port, const char* path, std::string& body,
             {
                 const std::string status(raw, 9, 3);
                 if (httpStatus) *httpStatus = atoi(status.c_str());
-                if (status == "200")
-                {
-                    body.assign(raw, sep + 4, raw.size() - sep - 4);
-                    ok = true;
-                }
+                body.assign(raw, sep + 4, raw.size() - sep - 4);
+                if (status == "200") ok = true;
             }
         }
 #ifdef LLM_DEBUG
@@ -1174,6 +1229,14 @@ void LlmMonitor::ProbePort(int port, PortState& st)
          body.find("default_generation_settings") != std::string::npos))
     {
         m.kind = "llama-server";
+        // Unsloth Studio implements this same llama.cpp probe surface in its
+        // FastAPI back end (routes/llama_compat.py) and tags props with
+        // build_info "unsloth-studio/<version>"; its OpenAI API and /metrics
+        // sit behind an sk-unsloth key. Label the row so the vendor is
+        // visible, the parsing (model, n_ctx, slots, Prometheus gauges) is
+        // identical.
+        if (body.find("unsloth-studio/") != std::string::npos)
+            m.kind = "unsloth";
 
         std::string mp;
         if (JsonFindString(body, "model_path", mp))
@@ -1230,7 +1293,8 @@ void LlmMonitor::ProbePort(int port, PortState& st)
         {
             // 3. LM Studio: /api/v1/models (0.3.x) with loaded_instances,
             //    older builds answer /api/v0/models with "state":"loaded".
-            rc = HttpGet(port, "/api/v1/models", body);
+            int lmStatus = 0;
+            rc = HttpGet(port, "/api/v1/models", body, &lmStatus);
             if (rc == 1 && body.find("\"models\"") != std::string::npos)
             {
                 m.kind = "lmstudio";
@@ -1246,6 +1310,19 @@ void LlmMonitor::ProbePort(int port, PortState& st)
                         m.nCtx = static_cast<int>(v);
                 }
                 st.hadServer = true;
+            }
+            else if (lmStatus == 401 &&
+                     body.find("LM Studio") != std::string::npos)
+            {
+                // Auth-protected LM Studio: its 401 body self-identifies
+                // the product ("An LM Studio API token is required..."),
+                // so the row appears right away (model/ctx stay unknown
+                // until a matching "1234:KEY" entry is set) and the GPU
+                // attribution works via the owner's process tree - the
+                // llama.cpp runtime engine is a child process.
+                m.kind = "lmstudio";
+                st.hadServer   = true;
+                st.sawAuthWall = true;
             }
             else if (rc >= 0)
             {
@@ -1395,12 +1472,30 @@ void LlmMonitor::ProbePort(int port, PortState& st)
         }
         else if (mstatus == 401)
         {
-            // Auth wall: the public key sits in the vendor's own config
-            // file. Collect() keeps resolving the listener owner for this
-            // port (sawAuthWall), RefreshAutoKeys maps the key by the
-            // owner's install path, and the next cycle probes with Bearer
-            // and classifies normally.
+            // Auth wall. Strata's key is readable from its config (the
+            // RefreshAutoKeys map unlocks it next cycle). Unsloth Studio's
+            // key is UI-only (hashed in a locked SQLite), but the launcher
+            // drops a marker file naming the exact listener:
+            // ~/.unsloth/studio/studio-<port>-<pid>.pid. Classify by it so
+            // the row appears and the GPU attribution follows the python
+            // process tree (its engine loads models in-process).
             st.sawAuthWall = true;
+            const std::string home = HomeDir();
+            const int owner = FindListenOwner(port);
+            if (!home.empty() && owner > 0)
+            {
+                std::string marker = home + "/.unsloth/studio/studio-";
+                marker += std::to_string(port);
+                marker += '-';
+                marker += std::to_string(owner);
+                marker += ".pid";
+                std::string discard;
+                if (ReadFileBounded(marker, discard, 256))
+                {
+                    m.kind = "unsloth";
+                    st.hadServer = true;
+                }
+            }
         }
     }
 

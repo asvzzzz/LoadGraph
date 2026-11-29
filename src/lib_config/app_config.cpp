@@ -548,10 +548,11 @@ AppConfig LoadAppConfig()
         }
         else if (key == "llm_api_key")
         {
-            // Bearer token for authenticated LM Studio servers, length-capped.
+            // Bearer token(s) for auth-protected servers: a bare global key
+            // or "PORT:KEY" entries, comma separated; length-capped.
             std::string v;
             if (!ReadJsonString(p, v)) SkipValue(p);
-            else if (v.size() <= 128)
+            else if (v.size() <= 512)
                 cfg.llm_api_key = v;
         }
         else if (key == "llm_auto")

@@ -80,6 +80,9 @@ struct AppConfig
     std::string llm_ports;
     // Optional Bearer token for servers that demand authentication (the
     // "API key" switch of an LM Studio server). Plaintext like http_pass.
+    // Also accepts "PORT:KEY" entries, comma separated ("1234:sk-lm,...")
+    // when several auth-protected vendors run at once; port-scoped keys
+    // win over the global one on their port.
     std::string llm_api_key;
     // Auto-discovery (default on): every loopback LISTEN socket becomes a
     // probe candidate (servers such as Strata move their API port between

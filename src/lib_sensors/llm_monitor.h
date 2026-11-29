@@ -170,6 +170,9 @@ private:
 
     std::vector<int>                     m_ports;
     std::string                          m_apiKey;   // manual global key
+    // Manual per-port keys ("PORT:KEY" entries in llm_api_key): win over
+    // the global key and the vendor auto-key on their own port.
+    std::unordered_map<int, std::string> m_manualKeys;
     bool                                 m_auto      = false;
     int                                  m_selfPort  = 0; // our own http server
     std::vector<std::pair<int, std::string>> m_autoKeys;  // port -> vendor key
