@@ -519,10 +519,19 @@ function llmRow(s) {
   if (s.ctx >= 0) parts.push('<span class="llm-metric">ctx ' + s.ctx + '</span>');
   if (s.slots_total >= 0)
       parts.push('<span class="llm-metric">slots ' + (s.slots_busy || 0) + '/' + s.slots_total + '</span>');
+  if (s.gpu_percent >= 0)
+      parts.push('<span class="llm-metric">gpu <b>' + s.gpu_percent.toFixed(0) + '%</b></span>');
+  if (s.vram_bytes >= 0)
+      parts.push('<span class="llm-metric">vram <b>' + (s.vram_bytes / (1024*1024*1024)).toFixed(1) + ' GB</b></span>');
   if (s.model) {
       var mo = esc(s.model);
       if (s.model_count > 1) mo += ' +' + (s.model_count - 1) + ' more';
       parts.push('<span class="llm-model">' + mo + '</span>');
+  }
+  if (s.pid > 0 || s.proc) {
+      var who = s.proc ? esc(String(s.proc).split(/[\\/]/).pop()) : '';
+      parts.push('<span class="llm-model">' + who +
+                 (s.pid > 0 ? (who ? ' ' : '') + 'pid ' + s.pid : '') + '</span>');
   }
   return '<div class="llm-row">' + parts.join('') + '</div>';
 }

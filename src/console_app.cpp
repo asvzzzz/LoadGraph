@@ -440,7 +440,12 @@ static std::string BuildFrame(const CpuMetrics& cpu, const RamMetrics& ram,
             }
             else
             {
-                out += "\n" + cDim + "    Gen      N/A (start llama-server with --metrics)";
+                // The hint differs: llama.cpp needs a startup flag the user
+                // controls; other products simply have no rate endpoint.
+                if (l.kind == "llama-server")
+                    out += "\n" + cDim + "    Gen      N/A (start llama-server with --metrics)";
+                else
+                    out += "\n" + cDim + "    Gen      N/A (server exposes no rate API)";
                 if (l.kind != "llama-server")
                     out += "\n" + cDim + "    prompt   N/A (no metrics endpoint)";
             }
@@ -465,6 +470,37 @@ static std::string BuildFrame(const CpuMetrics& cpu, const RamMetrics& ram,
                 // Trim a long model id to keep the frame narrow.
                 std::string m = (l.model.size() > 40) ? l.model.substr(0, 40) + "..." : l.model;
                 out += "\n" + cDim + "    Model  " + m + cReset;
+            }
+
+            // Owning process and its GPU attribution (WDDM counters on
+            // Windows; NVML charged memory on Linux).
+            if (l.pid > 0 || l.gpuPct >= 0.0 || l.vramBytes >= 0)
+            {
+                out += "\n" + cGpuLoad + "    GPU    " + cReset;
+                if (l.gpuPct >= 0.0)
+                {
+                    snprintf(tmp, sizeof(tmp), "%6.1f%%", l.gpuPct);
+                    out += cGpuLoad + std::string(tmp) + cReset;
+                }
+                else out += cDim + "   N/A" + cReset;
+                if (l.vramBytes >= 0)
+                {
+                    snprintf(tmp, sizeof(tmp), "  VRAM %5.1f GB",
+                             static_cast<double>(l.vramBytes) / (1024.0*1024*1024));
+                    out += cDim + std::string(tmp) + cReset;
+                }
+                if (l.pid > 0)
+                {
+                    snprintf(tmp, sizeof(tmp), "  pid %d", l.pid);
+                    out += cDim + std::string(tmp) + cReset;
+                }
+                if (!l.procName.empty())
+                {
+                    const size_t sep = l.procName.find_last_of("/\\");
+                    const std::string base = (sep == std::string::npos)
+                        ? l.procName : l.procName.substr(sep + 1);
+                    out += cDim + " " + base + cReset;
+                }
             }
         }
     }

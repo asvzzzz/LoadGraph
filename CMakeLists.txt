@@ -245,6 +245,8 @@ set(SENSORS_SOURCES
     src/lib_sensors/storage_monitor.cpp
     src/lib_sensors/llm_monitor.h
     src/lib_sensors/llm_monitor.cpp
+    src/lib_sensors/gpu_proc_monitor.h
+    src/lib_sensors/gpu_proc_monitor.cpp
     src/lib_sensors/power_table.h
     src/lib_sensors/power_table.cpp
     src/lib_sensors/metrics_api.h
@@ -365,7 +367,7 @@ if(WIN32)
         loadgraph_http
         ${wxWidgets_LIBRARIES}
         wbemuuid pdh psapi
-        ws2_32 rpcrt4 odbc32 shlwapi shell32 comctl32 ole32 oleaut32 uuid winmm advapi32 dwmapi
+        ws2_32 rpcrt4 odbc32 shlwapi shell32 comctl32 ole32 oleaut32 uuid winmm advapi32 dwmapi iphlpapi
     )
     set_target_properties(LoadGraphGUI PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
@@ -434,7 +436,7 @@ if(WIN32)
         loadgraph_config
         loadgraph_theme
         loadgraph_http
-        wbemuuid pdh psapi ws2_32 rpcrt4 odbc32 shlwapi shell32 comctl32 ole32 oleaut32 uuid winmm advapi32
+        wbemuuid pdh psapi ws2_32 rpcrt4 odbc32 shlwapi shell32 comctl32 ole32 oleaut32 uuid winmm advapi32 iphlpapi
     )
     set_target_properties(LoadGraphTTY PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"

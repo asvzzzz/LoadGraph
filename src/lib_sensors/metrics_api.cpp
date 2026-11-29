@@ -195,6 +195,10 @@ std::vector<LlmData> MetricsGetLlm()
         d.nCtx           = m.nCtx;
         d.slotsBusy      = m.slotsBusy;
         d.slotsTotal     = m.slotsTotal;
+        d.pid            = m.pid;
+        d.procName       = m.procName;
+        d.gpuPct         = m.gpuPct;
+        d.vramBytes      = m.vramBytes;
         out.push_back(std::move(d));
     }
     return out;

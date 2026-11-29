@@ -1060,6 +1060,27 @@ void MainFrame::OnTimer(wxTimerEvent&)
 				info += wxString::Format(" | prompt %.0f t/s", l.promptTokPerSec);
 			else if (l.kind != "llama-server")
 				info += " | tok/s not exposed";
+			if (l.pid > 0)
+			{
+				wxString base;
+				if (!l.procName.empty())
+				{
+					// wx 3.0's FromUTF8 only takes const char*: materialize
+					// the base name copy first, the ternary would hand out
+					// a dangling std::string temporary otherwise.
+					std::string base8 = l.procName;
+					const size_t sep = base8.find_last_of("\\/");
+					if (sep != std::string::npos) base8.erase(0, sep + 1);
+					base = wxString::FromUTF8(base8.c_str());
+				}
+				info += wxString::Format(" | pid %d", l.pid);
+				if (!base.empty()) info += " (" + base + ")";
+			}
+			if (l.gpuPct >= 0.0)
+				info += wxString::Format(" | GPU %.0f%%", l.gpuPct);
+			if (l.vramBytes >= 0)
+				info += wxString::Format(" | VRAM %.1f GB",
+					static_cast<double>(l.vramBytes) / (1024.0 * 1024.0 * 1024.0));
 		}
 		if (info.empty())
 			info = "no local servers detected (llm_ports in loadgraph.cfg)";

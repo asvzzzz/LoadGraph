@@ -35,6 +35,21 @@ static std::string Num(double v)
     return buf;
 }
 
+// Minimal JSON string escaper for externally-sourced text (model names,
+// process paths): quotes/backslashes escaped, control bytes replaced.
+static std::string Esc(const std::string& s)
+{
+    std::string r;
+    r.reserve(s.size() + 8);
+    for (char c : s)
+    {
+        if (c == '"' || c == '\\') { r += '\\'; r += c; }
+        else if (static_cast<unsigned char>(c) < 0x20) r += ' ';
+        else r += c;
+    }
+    return r;
+}
+
 // GPU load classification - determine workload type from utilization patterns.
 // Returns descriptive string for the "type" field.
 static std::string ClassifyGpuLoad(double load, double temp, double power, double fanPct)
@@ -152,24 +167,22 @@ void JsonlLogSnapshot(const CpuData& cpu, const RamData& ram,
     {
         const LlmData& l = llms[i];
         if (i > 0) json += ",";
-        // Model names come from external servers: escape them the same way
-        // the HTTP endpoint does, a quote in a path must not break the line.
-        std::string modelEsc;
-        for (char c : l.model)
-        {
-            if (c == '"' || c == '\\') { modelEsc += '\\'; modelEsc += c; }
-            else if (static_cast<unsigned char>(c) < 0x20) modelEsc += ' ';
-            else modelEsc += c;
-        }
+        // Model names and process paths come from outside: escape them the
+        // same way the HTTP endpoint does, a quote in a path must not break
+        // the JSONL line.
         json += "{\"kind\":\"" + l.kind + "\",";
         json += "\"port\":" + std::to_string(l.port) + ",";
-        json += "\"model\":\"" + modelEsc + "\",";
+        json += "\"model\":\"" + Esc(l.model) + "\",";
         json += "\"models\":" + std::to_string(l.modelCount) + ",";
         json += "\"gen\":" + Num(l.genTokPerSec) + ",";
         json += "\"prompt\":" + Num(l.promptTokPerSec) + ",";
         json += "\"ctx\":" + std::to_string(l.nCtx) + ",";
         json += "\"slots_busy\":" + std::to_string(l.slotsBusy) + ",";
-        json += "\"slots_total\":" + std::to_string(l.slotsTotal) + "}";
+        json += "\"slots_total\":" + std::to_string(l.slotsTotal) + ",";
+        json += "\"pid\":" + std::to_string(l.pid) + ",";
+        json += "\"gpu\":" + Num(l.gpuPct) + ",";
+        json += "\"vram\":" + Num(static_cast<double>(l.vramBytes) / (1024.0*1024*1024)) + ",";
+        json += "\"proc\":\"" + Esc(l.procName) + "\"}";
     }
 
     json += "]}";

@@ -14,7 +14,10 @@
 #ifdef PLATFORM_WINDOWS
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <iphlpapi.h>
+#include <tlhelp32.h>
 #pragma comment(lib, "ws2_32.lib")
+#pragma comment(lib, "iphlpapi.lib")
 #else
 #include <sys/socket.h>
 #include <sys/select.h>
@@ -24,6 +27,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <errno.h>
+#include <dirent.h>
 #endif
 
 // Response body cap for one probe request. The largest legitimate answer is a
@@ -34,6 +38,13 @@ static const int    kConnectMs     = 300;   // TCP connect timeout (loopback)
 static const int    kIoMs          = 400;   // send/recv inactivity timeout
 static const long long kTtlLiveMs  = 3000;  // refresh interval for a found server
 static const long long kTtlDeadMs  = 30000; // retry interval for a silent port
+// Owner-pid re-check cadence: one tcp-table snapshot on Windows is cheap,
+// the /proc/<pid>/fd scan on Linux is not.
+#ifdef PLATFORM_WINDOWS
+static const long long kPidTtlMs   = 5000;
+#else
+static const long long kPidTtlMs   = 60000;
+#endif
 
 // ============================================================================
 // Small text helpers (Prometheus line scan, tolerant JSON lookup).
@@ -211,6 +222,44 @@ void LlmMonitor::Collect()
         {
             st.lastProbeMs = nowMs;
             ProbePort(port, st);
+            if (!st.hadServer)
+            {
+                // Port went dead: drop the owner, a future server on the
+                // same port is a different process until proven otherwise.
+                st.pid = 0;
+                st.pidName.clear();
+                st.tree.clear();
+                st.engines.clear();
+                st.pidMs = 0;
+            }
+        }
+        // Owner refresh cadence: the Windows tcp table is one cheap call, so
+        // re-check it whenever the port is probed; the Linux /proc scan only
+        // every 60 s.
+        if (st.hadServer && (st.pidMs == 0 || nowMs - st.pidMs >= kPidTtlMs))
+        {
+            st.pidMs = nowMs;
+            const int owner = FindListenOwner(port);
+            if (owner != st.pid)
+            {
+                st.pid = owner;
+                st.pidName = GpuProcMonitor::ProcessName(owner);
+            }
+            // Rebuild the process tree on the same cadence: inference
+            // children come and go when models load or unload.
+            st.tree.clear();
+            st.engines.clear();
+            if (st.pid > 0) st.tree = ProcessTree(st.pid);
+            // Strata's CUDA engines run under an unrelated launcher, not
+            // under the node.exe that owns the API port: match them by
+            // image path so the GPU attribution still lands here.
+            if (st.pid > 0 && st.info.kind == "strata")
+            {
+                st.engines = FindEngineProcesses("strata", "components/engine");
+                for (const int p : st.engines)
+                    if (std::find(st.tree.begin(), st.tree.end(), p) == st.tree.end())
+                        st.tree.push_back(p);
+            }
         }
     }
 
@@ -224,8 +273,330 @@ void LlmMonitor::Collect()
               [](const LlmServerMetrics& a, const LlmServerMetrics& b)
               { return a.port < b.port; });
 
+    // Attach the owner process and its GPU attribution to each server row.
+    // Attribution covers the server's whole process tree: the port owner
+    // answers HTTP (often just node.exe or a supervisor), while the GPU
+    // work happens in an inference child. Utilizations of tree members
+    // are summed (different processes share an engine's time slices; on
+    // multi-GPU hosts the sum spans adapters, like a coarse Task Manager
+    // total), and so is the charged VRAM.
+    std::vector<int> pids;
+    for (size_t i = 0; i < res.size(); ++i)
+    {
+        const PortState& st = m_state[res[i].port];
+        res[i].pid       = st.pid;
+        res[i].procName  = st.pidName;
+        for (const int p : st.tree) pids.push_back(p);
+    }
+    std::sort(pids.begin(), pids.end());
+    pids.erase(std::unique(pids.begin(), pids.end()), pids.end());
+    if (!pids.empty())
+    {
+        const std::map<int, GpuProcInfo> gpu = m_gpuProcs.Sample(pids);
+        for (auto& row : res)
+        {
+            const PortState& st = m_state[row.port];
+            double gpuSum = -1.0;
+            long long vramSum = -1;
+            for (const int p : st.tree)
+            {
+                const auto it = gpu.find(p);
+                if (it == gpu.end()) continue;
+                // Fields the source does not expose on this OS stay -1.
+                if (it->second.gpuPct >= 0.0)
+                {
+                    if (gpuSum < 0.0) gpuSum = 0.0;
+                    gpuSum += it->second.gpuPct;
+                }
+                if (it->second.vramBytes >= 0)
+                {
+                    if (vramSum < 0) vramSum = 0;
+                    vramSum += static_cast<long long>(it->second.vramBytes);
+                }
+            }
+            if (gpuSum >= 0.0) row.gpuPct = gpuSum;
+            if (vramSum >= 0)  row.vramBytes = static_cast<int64_t>(vramSum);
+            // A proxy-fronted server (Strata's node.exe) never touches the
+            // GPU itself: display the engine process with the largest VRAM
+            // charge instead, that is the process the numbers belong to.
+            if (!st.engines.empty() && row.gpuPct >= 0.0)
+            {
+                int best = st.engines[0];
+                long long bestV = -1;
+                for (const int p : st.engines)
+                {
+                    const auto it = gpu.find(p);
+                    const long long v =
+                        (it != gpu.end() && it->second.vramBytes >= 0)
+                            ? static_cast<long long>(it->second.vramBytes) : -1;
+                    if (v > bestV) { bestV = v; best = p; }
+                }
+                row.pid      = best;
+                row.procName = GpuProcMonitor::ProcessName(best);
+            }
+        }
+    }
+
     std::lock_guard<std::mutex> lock(m_mutex);
     m_metrics = std::move(res);
+}
+
+// ============================================================================
+// Listen-socket owner (which process owns the server port)
+// ============================================================================
+
+#ifdef PLATFORM_WINDOWS
+int LlmMonitor::FindListenOwner(int port)
+{
+    DWORD size = 0;
+    if (GetExtendedTcpTable(nullptr, &size, FALSE, AF_INET,
+                            TCP_TABLE_OWNER_PID_ALL, 0) != ERROR_INSUFFICIENT_BUFFER
+        || size == 0)
+        return 0;
+    std::vector<char> buf(size);
+    if (GetExtendedTcpTable(buf.data(), &size, FALSE, AF_INET,
+                            TCP_TABLE_OWNER_PID_ALL, 0) != NO_ERROR)
+        return 0;
+    auto* tbl = reinterpret_cast<MIB_TCPTABLE_OWNER_PID*>(buf.data());
+    // Ports in this table are network-byte-order values in the low 16 bits;
+    // 127.0.0.1 appears as 0x0100007F, and 0.0.0.0 (0) also serves localhost.
+    const DWORD wantPort = static_cast<DWORD>(htons(static_cast<unsigned short>(port)));
+    for (DWORD i = 0; i < tbl->dwNumEntries; ++i)
+    {
+        const MIB_TCPROW_OWNER_PID& row = tbl->table[i];
+        if (row.dwState != MIB_TCP_STATE_LISTEN) continue;
+        if (row.dwLocalPort != wantPort) continue;
+        if (row.dwLocalAddr != 0x0100007Fu && row.dwLocalAddr != 0) continue;
+        return static_cast<int>(row.dwOwningPid);
+    }
+    return 0;
+}
+#else
+int LlmMonitor::FindListenOwner(int port)
+{
+    // Stage 1: find the socket inode of a LISTEN entry on this port in
+    // /proc/net/tcp{,6}. Line fields: sl local rem st tx:rx tr when retrnsmt
+    // uid timeout inode...; state 0A = LISTEN.
+    char want[8];
+    snprintf(want, sizeof(want), "%04X", static_cast<unsigned>(port));
+    unsigned long inode = 0;
+    const char* tables[2] = { "/proc/net/tcp", "/proc/net/tcp6" };
+    for (const char* table : tables)
+    {
+        FILE* f = fopen(table, "r");
+        if (!f) continue;
+        char line[1024];
+        if (fgets(line, sizeof(line), f) == nullptr) { fclose(f); continue; } // header
+        while (fgets(line, sizeof(line), f))
+        {
+            char sl[16], local[68], rem[68], stTok[8];
+            unsigned long ln = 0;
+            if (sscanf(line, " %s %s %s %s %*s %*s %*s %*s %*s %lu",
+                       sl, local, rem, stTok, &ln) != 5)
+                continue;
+            if (strcmp(stTok, "0A") != 0) continue; // not LISTEN
+            const char* colon = strchr(local, ':');
+            if (!colon || strcmp(colon + 1, want) != 0) continue;
+            inode = ln;
+            break;
+        }
+        fclose(f);
+        if (inode != 0) break;
+    }
+    if (inode == 0) return 0;
+
+    // Stage 2: which /proc/<pid>/fd entry points at that socket inode.
+    char tag[40];
+    snprintf(tag, sizeof(tag), "socket:[%lu]", inode);
+    DIR* dir = opendir("/proc");
+    if (!dir) return 0;
+    int found = 0;
+    struct dirent* ent = nullptr;
+    char path[300];
+    char link[80];
+    while ((ent = readdir(dir)) != nullptr)
+    {
+        bool numeric = ent->d_name[0] != '\0';
+        for (const char* c = ent->d_name; *c && numeric; ++c)
+            if (!isdigit(static_cast<unsigned char>(*c))) numeric = false;
+        if (!numeric) continue;
+        snprintf(path, sizeof(path), "/proc/%s/fd", ent->d_name);
+        DIR* fd = opendir(path);
+        if (!fd) continue;
+        struct dirent* fe = nullptr;
+        while ((fe = readdir(fd)) != nullptr)
+        {
+            snprintf(path, sizeof(path), "/proc/%s/fd/%s", ent->d_name, fe->d_name);
+            const ssize_t n = readlink(path, link, sizeof(link) - 1);
+            if (n > 0)
+            {
+                link[n] = '\0';
+                if (strcmp(link, tag) == 0) { found = atoi(ent->d_name); break; }
+            }
+        }
+        closedir(fd);
+        if (found) break;
+    }
+    closedir(dir);
+    return found;
+}
+#endif
+
+// ============================================================================
+// Process tree of a server port owner (HTTP front + inference children)
+// ============================================================================
+
+// (pid, ppid) for every process on the machine.
+#ifdef PLATFORM_WINDOWS
+static std::vector<std::pair<int, int>> SnapshotProcesses()
+{
+    std::vector<std::pair<int, int>> out;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return out;
+    PROCESSENTRY32W pe{};
+    pe.dwSize = sizeof(pe);
+    if (Process32FirstW(snap, &pe))
+    {
+        do
+            out.emplace_back(static_cast<int>(pe.th32ProcessID),
+                             static_cast<int>(pe.th32ParentProcessID));
+        while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    return out;
+}
+#else
+static std::vector<std::pair<int, int>> SnapshotProcesses()
+{
+    std::vector<std::pair<int, int>> out;
+    DIR* dir = opendir("/proc");
+    if (!dir) return out;
+    struct dirent* ent = nullptr;
+    char path[80];
+    while ((ent = readdir(dir)) != nullptr)
+    {
+        const int pid = atoi(ent->d_name);
+        if (pid <= 0) continue;
+        snprintf(path, sizeof(path), "/proc/%d/stat", pid);
+        FILE* f = fopen(path, "r");
+        if (!f) continue;
+        char line[1024];
+        int ppid = 0;
+        if (fgets(line, sizeof(line), f))
+        {
+            // Format: "pid (comm) state ppid ...". comm may contain spaces
+            // and parentheses, so anchor the parse on the LAST ')'.
+            char* cp = strrchr(line, ')');
+            if (cp) sscanf(cp + 2, "%*c %d", &ppid);
+        }
+        fclose(f);
+        if (ppid > 0) out.emplace_back(pid, ppid);
+    }
+    closedir(dir);
+    return out;
+}
+#endif
+
+std::vector<int> LlmMonitor::ProcessTree(int root)
+{
+    std::vector<int> tree;
+    if (root <= 0) return tree;
+    tree.push_back(root);
+    const auto procs = SnapshotProcesses();
+    // Breadth-first; the size cap bounds both the depth (servers nest one
+    // or two levels) and the cost for pathological fork bombs.
+    size_t head = 0;
+    while (head < tree.size() && tree.size() < 32)
+    {
+        const int parent = tree[head++];
+        for (const auto& pr : procs)
+        {
+            if (pr.second != parent) continue;
+            if (std::find(tree.begin(), tree.end(), pr.first) == tree.end())
+                tree.push_back(pr.first);
+        }
+    }
+    return tree;
+}
+
+// ASCII case-insensitive substring test.
+static bool CiContains(const std::string& hay, const char* needle)
+{
+    const size_t nlen = strlen(needle);
+    if (nlen == 0) return false;
+    for (size_t i = 0; i + nlen <= hay.size(); ++i)
+    {
+        size_t j = 0;
+        while (j < nlen &&
+               tolower(static_cast<unsigned char>(hay[i + j])) ==
+               tolower(static_cast<unsigned char>(needle[j])))
+            ++j;
+        if (j == nlen) return true;
+    }
+    return false;
+}
+
+std::vector<int> LlmMonitor::FindEngineProcesses(const char* nameNeedle,
+                                                 const char* pathNeedle)
+{
+    std::vector<int> out;
+
+    // Cheap first pass on the short executable name, full image path only
+    // for candidates (OpenProcess on every pid would be wasteful).
+#ifdef PLATFORM_WINDOWS
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return out;
+    PROCESSENTRY32W pe{};
+    pe.dwSize = sizeof(pe);
+    if (Process32FirstW(snap, &pe))
+    {
+        do
+        {
+            char nameA[260];
+            WideCharToMultiByte(CP_UTF8, 0, pe.szExeFile, -1, nameA,
+                                sizeof(nameA), nullptr, nullptr);
+            if (nameA[0] == '\0' || !CiContains(nameA, nameNeedle)) continue;
+            std::string full = GpuProcMonitor::ProcessName(
+                static_cast<int>(pe.th32ProcessID));
+            for (char& c : full) if (c == '\\') c = '/'; // one slash style
+            if (CiContains(full, pathNeedle))
+                out.push_back(static_cast<int>(pe.th32ProcessID));
+        }
+        while (Process32NextW(snap, &pe) && out.size() < 8);
+    }
+    CloseHandle(snap);
+#else
+    DIR* dir = opendir("/proc");
+    if (!dir) return out;
+    struct dirent* ent = nullptr;
+    char path[80];
+    while ((ent = readdir(dir)) != nullptr && out.size() < 8)
+    {
+        const int pid = atoi(ent->d_name);
+        if (pid <= 0) continue;
+        snprintf(path, sizeof(path), "/proc/%d/comm", pid);
+        FILE* f = fopen(path, "r");
+        if (!f) continue;
+        char comm[128];
+        const bool got = (fgets(comm, sizeof(comm), f) != nullptr);
+        fclose(f);
+        if (!got) continue;
+        size_t len = strlen(comm);
+        while (len > 0 && (comm[len - 1] == '\n' || comm[len - 1] == '\r'))
+            comm[--len] = '\0';
+        if (!CiContains(comm, nameNeedle)) continue;
+        snprintf(path, sizeof(path), "/proc/%d/exe", pid);
+        char exe[512];
+        const ssize_t n = readlink(path, exe, sizeof(exe) - 1);
+        if (n <= 0) continue;
+        exe[n] = '\0';
+        std::string full = exe;
+        for (char& c : full) if (c == '\\') c = '/';
+        if (CiContains(full, pathNeedle)) out.push_back(pid);
+    }
+    closedir(dir);
+#endif
+    return out;
 }
 
 int LlmMonitor::HttpGet(int port, const char* path, std::string& body)
@@ -576,6 +947,29 @@ void LlmMonitor::ProbePort(int port, PortState& st)
         }
     }
 
+    // 4. Strata: its web UI answers every unknown path (including /props)
+    //    with index.html, so the branches above miss it. The OpenAI-style
+    //    API sits on the same port behind a Bearer key, and its model list
+    //    carries an exact product tag ("owned_by":"strata"). No throughput
+    //    endpoint exists (private API on a second port returns 401), so
+    //    rates stay N/A and the GPU attribution carries the signal.
+    if (!st.hadServer)
+    {
+        std::string body2;
+        if (HttpGet(port, "/v1/models", body2) == 1 &&
+            body2.find("\"owned_by\":\"strata\"") != std::string::npos)
+        {
+            m.kind = "strata";
+            std::string label, idv;
+            if (JsonFindString(body2, "label", label))
+                m.model = label;
+            else if (JsonFindString(body2, "id", idv))
+                m.model = idv;
+            m.modelCount = JsonCount(body2, "\"object\":\"model\"");
+            st.hadServer = true;
+        }
+    }
+
     m.alive = st.hadServer;
     st.info = std::move(m);
 }
@@ -589,9 +983,11 @@ LlmMonitor* CreateLlmMonitor()
 
     // Parse the comma separated port list; reject anything out of range and
     // cap the list so a hand-edited config cannot stall the probe loop.
-    std::vector<int> ports;
+    // Custom ports are ADDITIVE: a server on a dynamic port (Strata picks a
+    // random one per run) must not cost the standard ports their probes.
+    std::vector<int> ports = { 1234, 8080, 8081, 9931, 11434, 5000, 8000 };
     const char* p = cfg.llm_ports.c_str();
-    while (*p && ports.size() < 12)
+    while (*p && ports.size() < 16)
     {
         char* end = nullptr;
         const long v = strtol(p, &end, 10);
@@ -602,16 +998,11 @@ LlmMonitor* CreateLlmMonitor()
         p = end;
         while (*p == ',' || *p == ' ' || *p == '\t') ++p;
     }
-    if (ports.empty())
-    {
-        // Compiled defaults: LM Studio (1234), llama.cpp classic (8080) and
-        // current llama-server default (9931), Ollama (11434), vLLM and
-        // text-generation-webui style ports.
-        ports = { 1234, 8080, 8081, 9931, 11434, 5000, 8000 };
-    }
 
-    LOGI("LLM monitor: probing loopback ports [%s]", cfg.llm_ports.empty()
-         ? "1234,8080,8081,9931,11434,5000,8000 (defaults)"
-         : cfg.llm_ports.c_str());
+    if (cfg.llm_ports.empty())
+        LOGI("LLM monitor: probing loopback ports 1234,8080,8081,9931,11434,5000,8000");
+    else
+        LOGI("LLM monitor: probing default ports plus custom list '%s'",
+             cfg.llm_ports.c_str());
     return new LlmMonitor(std::move(ports), cfg.llm_api_key);
 }

@@ -32,6 +32,13 @@ struct LlmData {
     int         nCtx            = -1;
     int         slotsBusy       = -1;
     int         slotsTotal      = -1;
+    // Process attribution of the server (who owns the port and how hard it
+    // hits the GPU): pid, image path, busiest-engine GPU %, VRAM charged to
+    // the process. -1/empty where the OS does not expose the value.
+    int         pid             = 0;
+    std::string procName;
+    double      gpuPct          = -1.0;
+    int64_t     vramBytes       = -1;
 };
 
 struct CpuData {

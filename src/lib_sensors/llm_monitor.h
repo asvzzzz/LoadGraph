@@ -2,6 +2,7 @@
 #define LLM_MONITOR_H
 
 #include "metrics_collector.h"
+#include "gpu_proc_monitor.h"
 
 #include <cstdint>
 #include <string>
@@ -26,6 +27,17 @@ struct LlmServerMetrics
     int         nCtx          = -1;   // context size of the loaded model
     int         slotsBusy     = -1;   // busy llama.cpp slots, -1 = N/A
     int         slotsTotal    = -1;   // total llama.cpp slots, -1 = N/A
+    // Process attribution ("how hard is THIS server hitting the GPU"): the
+    // pid owning the LISTEN socket, its image path, and GPU numbers summed
+    // over that pid's whole process tree via the GpuProcMonitor (Windows:
+    // WDDM counters like Task Manager; Linux: NVML charged memory) - the
+    // port owner is often only an HTTP front (Strata: node.exe), the GPU
+    // work happens in an inference child. gpuPct/vramBytes are -1 when the
+    // OS/source does not expose them.
+    int         pid           = 0;    // 0 = unknown
+    std::string procName;             // image path of pid, empty = unknown
+    double      gpuPct        = -1.0; // busiest-engine utilization, -1 = N/A
+    int64_t     vramBytes     = -1;   // VRAM charged to pid, -1 = N/A
 };
 
 // Polls the configured localhost ports and classifies the responder by the
@@ -56,6 +68,21 @@ private:
         long long            lastProbeMs = 0; // steady_clock ms, 0 = never
         bool                 hadServer   = false;
         LlmServerMetrics     info;
+        // Owning pid of the LISTEN socket; refreshed with its own cadence
+        // (one GetExtendedTcpTable call is cheap on Windows, the /proc scan
+        // on Linux is not, so Linux refreshes it rarely).
+        long long            pidMs   = 0;
+        int                  pid     = 0;
+        std::string          pidName;
+        // The LISTEN owner plus its descendant processes: real inference
+        // often runs in a child (Strata serves HTTP through node.exe and
+        // spawns an engine process, Ollama runs a llama.cpp child), and
+        // that child - not the port owner - carries the GPU usage.
+        std::vector<int>     tree;
+        // Vendor engine processes found outside the tree (Strata spawns its
+        // CUDA engines from a separate launcher, so the process tree alone
+        // misses them; they are matched by image path instead).
+        std::vector<int>     engines;
     };
 
     // Plain HTTP/1.1 GET over TCP to 127.0.0.1:port (no TLS - all the probe
@@ -68,9 +95,29 @@ private:
     // Runs the probe chain for one port and updates st (hadServer/info).
     void ProbePort(int port, PortState& st);
 
+    // Pid of the process LISTENing on 127.0.0.1/0.0.0.0:port, 0 when not
+    // found. Windows: one GetExtendedTcpTable snapshot. Linux: /proc/net/tcp*
+    // inode lookup plus an /proc/<pid>/fd scan (slower, hence its cadence).
+    static int FindListenOwner(int port);
+
+    // root plus all of its descendant pids (breadth-first, capped at 32
+    // members). The GPU work of an HTTP server usually happens in an
+    // inference child, so attribution must cover the whole tree.
+    static std::vector<int> ProcessTree(int root);
+
+    // Pids of processes whose executable name contains nameNeedle AND whose
+    // full image path contains pathNeedle (ASCII, case-insensitive): the
+    // vendor engine processes that run outside the server's own tree
+    // (Strata spawns its CUDA engines from a separate launcher).
+    static std::vector<int> FindEngineProcesses(const char* nameNeedle,
+                                                const char* pathNeedle);
+
     std::vector<int>                     m_ports;
     std::string                          m_apiKey;
     std::unordered_map<int, PortState>   m_state;
+    // Per-process GPU attribution for the server pids (Windows WDDM
+    // counters / Linux NVML lists). Owned by the collector thread only.
+    GpuProcMonitor                       m_gpuProcs;
 
     std::vector<LlmServerMetrics>        m_metrics; // guarded by m_mutex
 
