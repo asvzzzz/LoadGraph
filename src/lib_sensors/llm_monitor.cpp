@@ -277,6 +277,8 @@ void LlmMonitor::Collect()
                 st.pidName.clear();
                 st.tree.clear();
                 st.engines.clear();
+                st.cachedCtx = 0;
+                st.ctxMs = 0;
                 st.pidMs = 0;
             }
         }
@@ -312,6 +314,18 @@ void LlmMonitor::Collect()
                 for (const int p : st.engines)
                     if (std::find(st.tree.begin(), st.tree.end(), p) == st.tree.end())
                         st.tree.push_back(p);
+            }
+            // Refresh the launch-record context cache for Strata on the
+            // same cadence: a few KB file read, and the engine pid set it
+            // needs was just rebuilt above.
+            if (st.info.kind == "strata" &&
+                (st.ctxMs == 0 || nowMs - st.ctxMs >= kPidTtlMs))
+            {
+                st.ctxMs = nowMs;
+                std::vector<int> epg;
+                if (st.info.enginePid > 0) epg.push_back(st.info.enginePid);
+                for (const int p : st.engines) epg.push_back(p);
+                st.cachedCtx = ReadStrataMaxContext(epg);
             }
         }
     }
@@ -663,6 +677,73 @@ std::vector<int> LlmMonitor::FindEngineProcesses(const char* nameNeedle,
     closedir(dir);
 #endif
     return out;
+}
+
+// Reads a whole small text file into `out`, hard-capped at `cap` bytes.
+static bool ReadFileBounded(const std::string& path, std::string& out, size_t cap)
+{
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f) return false;
+    out.clear();
+    char buf[4096];
+    size_t n = 0;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0)
+    {
+        out.append(buf, n);
+        if (out.size() >= cap) break;
+    }
+    fclose(f);
+    return !out.empty();
+}
+
+// In a JSON document containing an args-style string array, returns the
+// integer held in the string token right after the flag token (e.g.
+// "--max-context", "524288"). 0 when absent or not a plain integer.
+static long long FindArgValue(const std::string& json, const char* flag)
+{
+    const std::string pat = std::string("\"") + flag + "\"";
+    const size_t p = json.find(pat);
+    if (p == std::string::npos) return 0;
+    const size_t open = json.find('"', p + pat.size());
+    if (open == std::string::npos) return 0;
+    const size_t close = json.find('"', open + 1);
+    if (close == std::string::npos) return 0;
+    const std::string v = json.substr(open + 1, close - open - 1);
+    char* end = nullptr;
+    const long long n = strtoll(v.c_str(), &end, 10);
+    if (end == v.c_str() || (end && *end != '\0')) return 0;
+    return n;
+}
+
+int LlmMonitor::ReadStrataMaxContext(const std::vector<int>& enginePids)
+{
+    for (const int pid : enginePids)
+    {
+        if (pid <= 0) continue;
+        const std::string exe = GpuProcMonitor::ProcessName(pid);
+        if (exe.empty()) continue;
+
+        // Install root = everything before the "components" directory of
+        // the engine image path; Strata's process registry sits beside it.
+        std::string norm = exe;
+        for (char& c : norm) if (c == '\\') c = '/';
+        const size_t cut = norm.find("/components/");
+        if (cut == std::string::npos) continue;
+
+        std::string file = norm.substr(0, cut);
+        file += "/procs/";
+        file += std::to_string(pid);
+        file += ".json";
+
+        std::string body;
+        if (!ReadFileBounded(file, body, 128 * 1024)) continue;
+
+        // Sanity bounds for a context size (1K..4M tokens): reject junk.
+        const long long v = FindArgValue(body, "--max-context");
+        if (v >= 1024 && v <= 4 * 1024 * 1024)
+            return static_cast<int>(v);
+    }
+    return 0;
 }
 
 int LlmMonitor::HttpGet(int port, const char* path, std::string& body)
@@ -1108,6 +1189,13 @@ void LlmMonitor::ProbePort(int port, PortState& st)
                         }
                     }
                 }
+
+                // The monitor only knows the real context for engines the
+                // host supervises itself. For an externally started engine
+                // Collect() caches the --max-context flag from Strata's own
+                // on-disk launch records; fill it in here.
+                if (m.nCtx < 0 && st.cachedCtx > 0)
+                    m.nCtx = st.cachedCtx;
 
                 // The endpoint answered, so "no current rate" is a measured
                 // idle (0), not an unknown (-1): the charts may flatline

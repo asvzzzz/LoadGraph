@@ -88,6 +88,12 @@ private:
         // CUDA engines from a separate launcher, so the process tree alone
         // misses them; they are matched by image path instead).
         std::vector<int>     engines;
+        // Strata's real context window read from its launch records
+        // (ReadStrataMaxContext), refreshed on the pid cadence; the
+        // monitor endpoint only knows it for host-supervised engines.
+        // 0 = never read / not found.
+        int                  cachedCtx = 0;
+        long long            ctxMs     = 0;
     };
 
     // Plain HTTP/1.1 GET over TCP to 127.0.0.1:port (no TLS - all the probe
@@ -116,6 +122,15 @@ private:
     // (Strata spawns its CUDA engines from a separate launcher).
     static std::vector<int> FindEngineProcesses(const char* nameNeedle,
                                                 const char* pathNeedle);
+
+    // Strata's real context window: its supervisor records every launched
+    // process in <install root>/procs/<pid>.json, where "cmd"/"args" repeat
+    // the exact engine flags ("--max-context", "524288"). The install root
+    // is derived from the engine image path (.../Strata/components/engine/
+    // <ver>/strata.exe -> .../Strata). Only the context number is extracted
+    // from these files - they also hold a private API key that is never
+    // read or logged. Returns 0 when no engine pid has the flag.
+    static int ReadStrataMaxContext(const std::vector<int>& enginePids);
 
     std::vector<int>                     m_ports;
     std::string                          m_apiKey;
