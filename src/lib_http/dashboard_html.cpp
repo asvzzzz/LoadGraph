@@ -518,8 +518,10 @@ function llmRow(s) {
   else
       parts.push('<span class="llm-metric">gen N/A' +
                  (s.kind === 'llama-server' ? ' (needs --metrics)' : '') + '</span>');
-  if (s.prompt_tok_s >= 0)
+  if (s.prompt_tok_s > 0)
       parts.push('<span class="llm-metric">prompt <b>' + s.prompt_tok_s.toFixed(0) + '</b> tok/s</span>');
+  else if (s.prompt_tok_s === 0)
+      parts.push('<span class="llm-metric">prompt idle</span>');
   if (s.ctx >= 0) parts.push('<span class="llm-metric">ctx ' + s.ctx + '</span>');
   if (s.slots_total >= 0)
       parts.push('<span class="llm-metric">slots ' + (s.slots_busy || 0) + '/' + s.slots_total + '</span>');

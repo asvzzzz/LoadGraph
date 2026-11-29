@@ -450,10 +450,16 @@ static std::string BuildFrame(const CpuMetrics& cpu, const RamMetrics& ram,
                     out += "\n" + cDim + "    prompt   N/A (no metrics endpoint)";
             }
 
-            if (l.promptTokPerSec >= 0.0)
+            if (l.promptTokPerSec > 0.0)
             {
                 snprintf(tmp, sizeof(tmp), "%7.1f t/s", l.promptTokPerSec);
                 out += "\n" + cGpuVram + "    Prompt " + cReset + std::string(tmp);
+            }
+            else if (l.promptTokPerSec >= 0.0)
+            {
+                // Confirmed idle (the endpoint says "no prompt being read
+                // right now") - a word reads better than a bare zero.
+                out += "\n" + cGpuVram + "    Prompt " + cDim + "    idle" + cReset;
             }
             if (l.nCtx >= 0)
             {

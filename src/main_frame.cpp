@@ -1076,8 +1076,10 @@ void MainFrame::OnTimer(wxTimerEvent&)
 				info += wxString::Format(" | ctx %d", l.nCtx);
 			if (l.slotsTotal >= 0)
 				info += wxString::Format(" | slots %d/%d", l.slotsBusy, l.slotsTotal);
-			if (l.promptTokPerSec >= 0.0)
+			if (l.promptTokPerSec > 0.0)
 				info += wxString::Format(" | prompt %.0f t/s", l.promptTokPerSec);
+			else if (l.promptTokPerSec >= 0.0)
+				info += " | prompt idle";
 			else if (l.kind != "llama-server")
 				info += " | tok/s not exposed";
 			if (l.pid > 0)
