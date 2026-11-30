@@ -57,14 +57,18 @@ static const char* kHtmlPageHead = R"(<!DOCTYPE html>
   .llm-model { color: #9aa0b4; white-space: nowrap; overflow: hidden;
                text-overflow: ellipsis; max-width: 100%; }
   .llm-sep { flex-basis: 100%; height: 0; }
-  /* LLM chart strips: tokens/s and GPU % share ONE fixed-height row, so the
-     card keeps its "fixed height" role in the equal-chart-height solve and the
-     stretchable charts only give up one label line. The two curves are told
-     apart by color, matching the label row above them; those colors arrive as
-     custom properties set on #llmSection itself, which keeps inline style
-     attributes out of the generated markup - that markup string is also the
+  /* LLM chart strips: tokens/s and GPU % share ONE row, whose height updateFlex()
+     solves together with every other chart row - the 44 px here is only the
+     default before the first solve, so the strips never stand out as taller or
+     shorter than the CPU and GPU charts. The two curves are told apart by
+     color, matching the label row above them; those colors arrive as custom
+     properties set on #llmSection itself, which keeps inline style attributes
+     out of the generated markup - that markup string is also the
      change-detection signature updateLlm() compares between ticks. */
-  #llmSection .llm-pair { flex: 0 0 44px; min-height: 44px; display: flex; gap: 4px; }
+  #llmSection .llm-pair { flex: 0 1 44px; min-height: 0; display: flex; gap: 4px; }
+  /* min-width:0 lets the two strips shrink below a canvas' intrinsic 300 px on
+     a narrow window, exactly like .chart-cell does in the stretched rows. */
+  #llmSection .llm-pair canvas { min-width: 0; }
   #llmSection .lb-tok { color: var(--c-llm-strip, #03a9f4); }
   #llmSection .lb-gpu { color: var(--c-gpu-strip, #e91e63); }
 
@@ -457,8 +461,8 @@ function updateGpu(d) {
     }
 )";
 // Third chunk: MSVC rejects a single raw string over ~16 KB (C2026), so the
-// page script is kept in two literals and joined once in GetHtmlBody(). The
-// split is only at a line boundary, the resulting text is byte-identical.
+// page script is kept in several literals and joined once in GetHtmlBody().
+// The split is only at a line boundary, the resulting text is byte-identical.
 static const char* kHtmlPageBody3 = R"(
 
     // Row 1: Load | Temp.
@@ -657,6 +661,11 @@ function updateLlm(d) {
   }
 }
 
+)";
+// Fourth chunk: the layout solver and the refresh loop. Split off for the same
+// reason as the others - MSVC rejects a single raw string over ~16 KB (C2026).
+// The break is at a line boundary, so the concatenated page is byte-identical.
+static const char* kHtmlPageBody4 = R"(
 // -- Exact layout: every chart gets the SAME pixel height. The free height of
 // .content is described by  F = sum(rows_i*(label+H) + overhead_i) + gaps,
 // where overhead_i is what a section spends on everything that is not a chart
@@ -734,11 +743,19 @@ function updateFlex() {
     groups.forEach(function(gr) { totalRows += gr.rows; fixed += gr.oh; });
     fixed += cssNum(getComputedStyle(content).rowGap) * Math.max(0, groups.length - 1);
 
-    // The LLM card has a fixed height of its own; it consumes free space
-    // before the stretchable chart rows divide what is left.
+    // The LLM card: its text rows and the label line are fixed overhead, but
+    // its strip row is a chart row like any other. Counting it here is what
+    // makes the tokens/s and GPU strips end up the same pixel height as the
+    // CPU and GPU charts instead of the fixed 44 px the CSS only uses before
+    // the first solve.
     var llmSec = document.getElementById('llmSection');
-    if (llmSec && llmSec.offsetParent !== null)
-        fixed += llmSec.offsetHeight + cssNum(getComputedStyle(content).rowGap);
+    var llmPair = null;
+    if (llmSec && llmSec.offsetParent !== null) {
+        llmPair = llmSec.querySelector('.llm-pair');
+        fixed += llmSec.offsetHeight - (llmPair ? llmPair.offsetHeight : 0) +
+                 cssNum(getComputedStyle(content).rowGap);
+        if (llmPair) totalRows += 1;
+    }
 
     if (totalRows <= 0) return;
 
@@ -755,6 +772,14 @@ function updateFlex() {
             p.el.style.flex = '0 1 ' + (p.rows * (valH + H) + p.oh) + 'px';
         });
     });
+
+    // The LLM strip row gets exactly the same pixel height as every solved
+    // chart row, and the two canvases inside stretch to it. Written only when
+    // the value changes, so an idle dashboard performs no extra restyle.
+    if (llmPair) {
+        var basis = H + 'px';
+        if (llmPair.style.flexBasis !== basis) llmPair.style.flex = '0 1 ' + basis;
+    }
 }
 
 function redrawAll() {
@@ -824,7 +849,8 @@ fetchMetrics();
 std::string GetHtmlBody()
 {
     static const std::string s =
-        std::string(kHtmlPageBody1) + kHtmlPageBody2 + kHtmlPageBody3;
+        std::string(kHtmlPageBody1) + kHtmlPageBody2 + kHtmlPageBody3 +
+        kHtmlPageBody4;
     return s;
 }
 
