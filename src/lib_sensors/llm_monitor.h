@@ -29,6 +29,12 @@ struct LlmServerMetrics
     double      genTokPerSec  = -1.0; // generated tokens/s, -1 = N/A
     double      promptTokPerSec = -1.0; // prompt processing tokens/s, -1 = N/A
     int         nCtx          = -1;   // context size of the loaded model
+    // Tokens currently occupying that window (the same "156k / 512k" number the
+    // Strata monitor screen shows). Sources, in order: the host's
+    // context.usedTokens gauge, or - when the engine runs outside the host's
+    // supervisor and the gauge stays empty - tokensIn + tokensOut of the newest
+    // request the host reported. -1 = the server does not say.
+    int         ctxUsed       = -1;
     int         slotsBusy     = -1;   // busy inference slots, -1 = not exposed
     int         slotsTotal    = -1;   // configured slot count, -1 = not exposed
     // Engine process named by the server itself (Strata's /api/monitor
@@ -133,6 +139,9 @@ private:
         // live server is not asked for foreign endpoints every 3 s (several
         // vendors log every unknown path as an error in their own output).
         std::string          kindHint;
+        // Last rate-only refresh of this port (see kRateTtlMs), steady_clock
+        // ms; 0 = not refreshed yet (the next metrics tick does it).
+        long long            rateMs = 0;
     };
 
     // Plain HTTP/1.1 GET over TCP to 127.0.0.1:port (no TLS - all the probe
@@ -148,6 +157,33 @@ private:
 
     // Runs the probe chain for one port and updates st (hadServer/info).
     void ProbePort(int port, PortState& st);
+
+    // Applies one Strata /api/monitor payload to a row: rate gauges, the
+    // newest-request fallback, engine pid and the context precedence. Used by
+    // the probe chain and by the 1 s rate pass, so both read the numbers the
+    // same way.
+    void ApplyMonitorJson(const std::string& mon, PortState& st,
+                          LlmServerMetrics& m);
+
+    // llama.cpp family Prometheus gauges (needs the server's --metrics flag).
+    void ReadPromRates(int port, LlmServerMetrics& m);
+
+    // Refreshes only the throughput of an already classified server (Strata's
+    // monitor endpoint, llama.cpp family /metrics). Runs once per metrics tick
+    // so a generating model moves like it does on the vendor's own screen.
+    void RefreshRates(int port, PortState& st);
+
+    void Publish(std::vector<LlmServerMetrics>&& rows);
+
+    // Builds the current frame from the per-port state and publishes it (the
+    // GPU attribution may still be missing for rows found mid-sweep).
+    void PublishNow();
+
+    // Reduces a frame to one row per server (kind + listener owner pid).
+    void CollapseDupes(std::vector<LlmServerMetrics>& rows);
+
+    // Adds the owner process and the per-adapter GPU numbers to each row.
+    void AttachAttribution(std::vector<LlmServerMetrics>& rows);
 
     // Pid of the process LISTENing on 127.0.0.1/0.0.0.0:port, 0 when not
     // found. Windows: one GetExtendedTcpTable snapshot. Linux: /proc/net/tcp*
@@ -186,7 +222,7 @@ private:
     // state.json) and its runtime records (runtime/app-*.json can name the
     // host API port). A key is only ever sent as Bearer to its own port;
     // nothing is logged.
-    void RefreshAutoKeys(long long nowMs);
+    void RefreshAutoKeys(long long nowMs, bool force = false);
     std::string ApiKeyForPort(int port) const;
 
     std::vector<int>                     m_ports;

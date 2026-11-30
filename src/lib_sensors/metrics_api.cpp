@@ -193,6 +193,7 @@ std::vector<LlmData> MetricsGetLlm()
         d.genTokPerSec   = m.genTokPerSec;
         d.promptTokPerSec = m.promptTokPerSec;
         d.nCtx           = m.nCtx;
+        d.ctxUsed        = m.ctxUsed;
         d.slotsBusy      = m.slotsBusy;
         d.slotsTotal     = m.slotsTotal;
         d.pid            = m.pid;

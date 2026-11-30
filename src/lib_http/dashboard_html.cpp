@@ -544,6 +544,14 @@ static const char* kHtmlPageBody3 = R"(
 // servers that expose a rate, and their merged GPU load. llama.cpp with
 // --metrics gives real tok/s gauges; Ollama and LM Studio report the loaded
 // model but no rate, which shows as N/A rather than an invented number.
+// Token counts in the vendor's notation: "524k" for 524288, "512" for a small
+// window. 1k = 1024 tokens, which is how Strata's own monitor prints it.
+function fmtTok(n) {
+  if (n < 0) return '?';
+  if (n < 1024) return String(n);
+  return Math.round(n / 1024) + 'k';
+}
+
 function llmRow(s) {
   var parts = [];
   parts.push('<span class="llm-name">' + esc(s.kind) + ' @' + s.port + '</span>');
@@ -556,7 +564,15 @@ function llmRow(s) {
       parts.push('<span class="llm-metric">prompt <b>' + s.prompt_tok_s.toFixed(0) + '</b> tps</span>');
   else if (s.prompt_tok_s === 0)
       parts.push('<span class="llm-metric">prompt idle</span>');
-  if (s.ctx >= 0) parts.push('<span class="llm-metric">ctx ' + s.ctx + '</span>');
+  if (s.ctx >= 0) {
+      // Fill first, size second - the order the Strata monitor uses: a third of
+      // the window busy reads as "156k / 512k 30%" instead of a bare limit.
+      var ctxTxt = (s.ctx_used >= 0)
+          ? fmtTok(s.ctx_used) + ' / ' + fmtTok(s.ctx) +
+            ' ' + Math.round(s.ctx_used * 100 / s.ctx) + '%'
+          : fmtTok(s.ctx);
+      parts.push('<span class="llm-metric">ctx <b>' + ctxTxt + '</b></span>');
+  }
   if (s.slots_total >= 0)
       // Some servers name the slot count without saying how many are busy
       // (LM Studio): the busy side shows "?" instead of a made-up 0.

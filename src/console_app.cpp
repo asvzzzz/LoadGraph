@@ -194,6 +194,15 @@ static std::string AnsiColor(const char* hex)
 // ============================================================================
 // BuildFrame - unified ANSI output for both Windows (VT enabled) and Linux.
 // ============================================================================
+// Token count in the vendor's notation (1k = 1024 tokens), the same shape the
+// GUI and the web dashboard print: "212k / 512k  41%".
+static std::string TokensK(int v)
+{
+    if (v < 0)      return "?";
+    if (v < 1024)   return std::to_string(v);
+    return std::to_string((v + 512) / 1024) + "k";
+}
+
 static std::string BuildFrame(const CpuMetrics& cpu, const RamMetrics& ram,
                               const std::vector<GpuMetrics>& gpus, int barCols)
 {
@@ -463,8 +472,19 @@ static std::string BuildFrame(const CpuMetrics& cpu, const RamMetrics& ram,
             }
             if (l.nCtx >= 0)
             {
-                snprintf(tmp, sizeof(tmp), "%d", l.nCtx);
-                out += "\n" + cGpuVram + "    Ctx    " + cReset + std::string(tmp);
+                // "used / total  pct" when the server says how full the window
+                // is, the bare limit otherwise.
+                std::string ctxTxt;
+                if (l.ctxUsed >= 0)
+                {
+                    const int pct = (l.nCtx > 0)
+                        ? (int)(((long long)l.ctxUsed * 100 + l.nCtx / 2) / l.nCtx)
+                        : 0;
+                    ctxTxt = TokensK(l.ctxUsed) + " / " + TokensK(l.nCtx) +
+                             "  " + std::to_string(pct) + "%";
+                }
+                else ctxTxt = TokensK(l.nCtx);
+                out += "\n" + cGpuVram + "    Ctx    " + cReset + ctxTxt;
             }
             if (l.slotsTotal >= 0)
             {

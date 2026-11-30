@@ -39,6 +39,16 @@ static wxColour HexColor(const std::string& hex)
 static const double kAlarmTempC  = 80.0;
 static const int    kGraphHeightPx = 40;
 
+// Token count in the vendor's notation: 1k = 1024 tokens, so "512k" means the
+// same 524288 window the server's own monitor screen shows. Shared by the GUI
+// line; the TTY and the dashboard use the same shape.
+static wxString FormatTokensK(int n)
+{
+	if (n < 0)    return wxString("?");
+	if (n < 1024) return wxString::Format("%d", n);
+	return wxString::Format("%dk", (n + 512) / 1024);
+}
+
 // Format uptime in ms as "YY:MM:DD HH:MI:SS", omitting leading zero groups.
 // Short uptimes (< 1 min) render as "<N> s" to avoid bare numbers like "05".
 static wxString FormatUptime(uint64_t totalMs)
@@ -1177,7 +1187,22 @@ void MainFrame::OnTimer(wxTimerEvent&)
 			if (l.modelCount > 1)
 				info += wxString::Format(" +%d more", l.modelCount - 1);
 			if (l.nCtx >= 0)
-				info += wxString::Format(" | ctx %d", l.nCtx);
+			{
+				// Fill first, size second, like the Strata monitor: the number
+				// that matters is how much of the window is busy, not the limit.
+				if (l.ctxUsed >= 0)
+				{
+					const long long pct = (l.nCtx > 0)
+						? ((long long)l.ctxUsed * 100 + l.nCtx / 2) / l.nCtx : 0;
+					// Concatenated rather than printf("%s", wxString): the wide
+					// and narrow builds of wx disagree on what %s expects.
+					info += " | ctx " + FormatTokensK(l.ctxUsed) + " / " +
+					        FormatTokensK(l.nCtx) +
+					        wxString::Format("  %d%%", (int)pct);
+				}
+				else
+					info += " | ctx " + FormatTokensK(l.nCtx);
+			}
 			if (l.slotsTotal >= 0)
 			{
 				// LM Studio names the slot count (its config.parallel) but not

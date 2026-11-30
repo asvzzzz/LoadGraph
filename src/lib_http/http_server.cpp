@@ -210,11 +210,11 @@ static std::string BuildJson()
         snprintf(buf, sizeof(buf),
             "\",\"port\":%d,\"model_count\":%d,"
             "\"gen_tok_s\":%.1f,\"prompt_tok_s\":%.1f,"
-            "\"ctx\":%d,\"slots_busy\":%d,\"slots_total\":%d,"
+            "\"ctx\":%d,\"ctx_used\":%d,\"slots_busy\":%d,\"slots_total\":%d,"
             "\"pid\":%d,\"gpu_percent\":%.1f,\"vram_bytes\":%lld,\"proc\":\"",
             l.port, l.modelCount,
             SafeDouble(l.genTokPerSec), SafeDouble(l.promptTokPerSec),
-            l.nCtx, l.slotsBusy, l.slotsTotal,
+            l.nCtx, l.ctxUsed, l.slotsBusy, l.slotsTotal,
             l.pid, SafeDouble(l.gpuPct), (long long)l.vramBytes);
         out += buf;
         out += JsonEscape(l.procName.c_str());

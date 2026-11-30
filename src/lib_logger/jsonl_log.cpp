@@ -177,6 +177,7 @@ void JsonlLogSnapshot(const CpuData& cpu, const RamData& ram,
         json += "\"gen\":" + Num(l.genTokPerSec) + ",";
         json += "\"prompt\":" + Num(l.promptTokPerSec) + ",";
         json += "\"ctx\":" + std::to_string(l.nCtx) + ",";
+        json += "\"ctx_used\":" + std::to_string(l.ctxUsed) + ",";
         json += "\"slots_busy\":" + std::to_string(l.slotsBusy) + ",";
         json += "\"slots_total\":" + std::to_string(l.slotsTotal) + ",";
         json += "\"pid\":" + std::to_string(l.pid) + ",";

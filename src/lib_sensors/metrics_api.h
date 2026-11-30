@@ -31,6 +31,7 @@ struct LlmData {
     double      genTokPerSec    = -1.0;
     double      promptTokPerSec = -1.0;
     int         nCtx            = -1;
+    int         ctxUsed         = -1;   // tokens filling that window
     int         slotsBusy       = -1;
     int         slotsTotal      = -1;
     // Process attribution of the server (who owns the port and how hard it
