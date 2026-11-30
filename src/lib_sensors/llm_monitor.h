@@ -158,6 +158,14 @@ private:
         // live server is not asked for foreign endpoints every 3 s (several
         // vendors log every unknown path as an error in their own output).
         std::string          kindHint;
+        // Engine endpoints the server itself declares off, read from the
+        // availability map Unsloth Studio answers on /props while its engine is
+        // stopped: "endpoint_slots":false, "endpoint_metrics":false). Probing an
+        // endpoint the server says is off only collects 503 answers, so these
+        // flags gate the /slots probe and the 1 s Prometheus pass until the next
+        // /props read refreshes them.
+        bool                 slotsOff = false;
+        bool                 promOff  = false;
         // Last Prometheus counter snapshot of a llama.cpp family server, used
         // to turn cumulative counters into the throughput of this window (see
         // ReadPromRates). -1 = no baseline yet.

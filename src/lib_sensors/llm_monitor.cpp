@@ -1403,6 +1403,8 @@ void LlmMonitor::ProbePort(int port, PortState& st)
 {
     st.hadServer = false;
     st.sawAuthWall = false;
+    st.slotsOff = false;
+    st.promOff  = false;
 
     LlmServerMetrics m{};
     m.port = port;
@@ -1443,10 +1445,42 @@ void LlmMonitor::ProbePort(int port, PortState& st)
     // 1. llama.cpp server: GET /props is answered by default; the mutation
     //    flag --props only enables POST. Shape check on the JSON keys, not
     //    on the exact text - the llama.cpp server's documented API shape.
-    if (from == 0 && rc == 1 &&
+    //
+    //    Unsloth Studio proxies that payload while its engine runs, and keeps
+    //    answering on the same URL after the engine is stopped or the model is
+    //    unloaded - then /props carries only its own availability map:
+    //      {"endpoint_props":false,"endpoint_slots":false,
+    //       "endpoint_metrics":false,"build_info":"unsloth-studio/v0.1.925"}
+    //    The vendor tag is in both shapes, so it also identifies the server on
+    //    its own: the row stays listed (engine-only fields left N/A) instead of
+    //    the port falling out of the list while Studio is open with no model
+    //    loaded. The availability map is honoured so the endpoints the server
+    //    declares off are not probed every cycle.
+    const bool llamaShape =
         (body.find("model_path") != std::string::npos ||
-         body.find("default_generation_settings") != std::string::npos))
+         body.find("default_generation_settings") != std::string::npos);
+    const bool vendorTag =
+        (body.find("unsloth-studio/") != std::string::npos);
+    // "endpoint_slots":false, tolerant of pretty-printed JSON (the value may
+    // follow the colon on the next line).
+    auto declaresOff = [&body](const char* key) -> bool {
+        const size_t p = body.find(key);
+        if (p == std::string::npos) return false;
+        size_t q = p + strlen(key);
+        auto skipWs = [&body](size_t i) {
+            while (i < body.size() &&
+                   (body[i] == ' ' || body[i] == '\t' ||
+                    body[i] == '\n' || body[i] == '\r')) ++i;
+            return i;
+        };
+        q = skipWs(q);
+        if (q >= body.size() || body[q] != ':') return false;
+        return body.compare(skipWs(q + 1), 5, "false") == 0;
+    };
+    if (from == 0 && rc == 1 && (llamaShape || vendorTag))
     {
+        st.slotsOff = declaresOff("\"endpoint_slots\"");
+        st.promOff  = declaresOff("\"endpoint_metrics\"");
         m.kind = "llama-server";
         // Unsloth Studio implements this same llama.cpp probe surface in its
         // FastAPI back end (routes/llama_compat.py) and tags props with
@@ -1454,7 +1488,7 @@ void LlmMonitor::ProbePort(int port, PortState& st)
         // sit behind an sk-unsloth key. Label the row so the vendor is
         // visible, the parsing (model, n_ctx, slots, Prometheus gauges) is
         // identical.
-        if (body.find("unsloth-studio/") != std::string::npos)
+        if (vendorTag)
             m.kind = "unsloth";
 
         std::string mp;
@@ -1470,7 +1504,7 @@ void LlmMonitor::ProbePort(int port, PortState& st)
         if (HttpGet(port, "/v1/models", body2) == 1)
             m.modelCount = JsonCountKeyTrue(body2, "loaded");
 
-        if (HttpGet(port, "/slots", body2) == 1)
+        if (!st.slotsOff && HttpGet(port, "/slots", body2) == 1)
         {
             // "is_processing" occurrences = total slots; the ":true" count
             // tolerates pretty-printed JSON ("is_processing": true).
@@ -1810,6 +1844,13 @@ void LlmMonitor::ApplyMonitorJson(const std::string& mon, PortState& st,
 // not reported.
 void LlmMonitor::ReadPromRates(int port, LlmServerMetrics& m, PortState& st)
 {
+    // The server itself declared the endpoint off (Unsloth Studio with its
+    // engine stopped answers /metrics with 503): nothing to read, and asking
+    // once a second only adds traffic to the user's server. The flag is
+    // refreshed on every probe cycle, so it clears as soon as the engine is
+    // back.
+    if (st.promOff) return;
+
     std::string body;
     if (HttpGet(port, "/metrics", body) != 1) return;
 
