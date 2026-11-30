@@ -927,6 +927,50 @@ void MainFrame::ApplyHeightAdjustment(const std::string& key, bool showingItem)
 	if (m_content) m_content->Refresh();
 }
 
+void MainFrame::SyncHeightToContent()
+{
+	wxSizer* sizer = GetSizer();
+	if (!sizer) return;
+
+	// A hidden window, a shorter label or a new row all change the sizer's
+	// minimum; until the cached best sizes are dropped, CalcMin() keeps
+	// reporting the old geometry.
+	if (m_content) m_content->InvalidateBestSize();
+	InvalidateBestSize();
+
+	const wxPoint pos = GetPosition();
+	const wxSize  cs  = GetClientSize();
+	const wxSize  mn  = sizer->CalcMin();
+
+	// Never shrink the window here (the user may have made it taller on
+	// purpose), only make it tall enough for the content. The same display
+	// work-area cap the startup fit uses applies, so a taller window is not
+	// pushed off the screen.
+	int newH = std::max(cs.y, mn.y);
+	const int dispIdx = wxDisplay::GetFromPoint(pos);
+	if (dispIdx != wxNOT_FOUND)
+	{
+		const int maxH = wxDisplay(dispIdx).GetClientArea().height - 80;
+		if (maxH > 0 && newH > maxH) newH = maxH;
+	}
+
+	// The minimum has to follow the content too, otherwise a stale one keeps
+	// the window smaller than the rows need - the deficit is exactly what
+	// collapses them. It is capped by the reachable height (newH) for the same
+	// reason: a minimum that cannot be reached would make the deficit
+	// permanent.
+	const wxSize deco = GetSize() - GetClientSize();
+	SetMinSize(wxSize(std::max(480, mn.x + deco.x),
+	                  std::max(540, std::min(mn.y, newH) + deco.y)));
+
+	if (newH != cs.y) SetClientSize(cs.x, newH);
+	Layout();
+	SetPosition(pos);
+	RefreshSectionBoxes();
+	Refresh();
+	if (m_content) m_content->Refresh();
+}
+
 void MainFrame::EnsureCpuFanPanel(int fanRpm)
 {
 	if (m_cpuFanGraph || fanRpm <= 0) return;
@@ -1216,7 +1260,9 @@ void MainFrame::OnTimer(wxTimerEvent&)
 				                 lines * dc.GetCharHeight() + 2);
 				m_llmInfoText->SetMinSize(bsz);
 				m_llmInfoText->SetMaxSize(bsz);
-				if (m_content) m_content->Layout();
+				// The wrapped label is taller than before: the content needs
+				// more space, and the window (and its minimum) has to follow.
+				SyncHeightToContent();
 			}
 			m_llmInfoRaw   = info;
 			m_llmInfoWidth = availW;
@@ -1235,7 +1281,9 @@ void MainFrame::OnTimer(wxTimerEvent&)
 					if (allowed)
 					{
 						m_llmTokGraph->Show();
-						if (m_content) m_content->Layout();
+						// A new row makes the content taller: keep the window
+						// and its minimum in step so nothing gets squeezed.
+						SyncHeightToContent();
 					}
 				}
 				m_llmTokGraph->AddPoint(sumGen);
@@ -1261,7 +1309,7 @@ void MainFrame::OnTimer(wxTimerEvent&)
 					if (allowed)
 					{
 						m_llmGpuGraph->Show();
-						if (m_content) m_content->Layout();
+						SyncHeightToContent();
 					}
 				}
 				// Sum over servers of the Task-Manager-style per-process

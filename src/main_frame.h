@@ -190,6 +190,15 @@ private:
     void OnSuperIoFanToggle(wxCommandEvent& evt);
     void ApplyHeightAdjustment(const std::string& key, bool showingItem);
 
+    // Re-fits the window height and its minimum after a part of the UI changed
+    // size on its own - an LLM chart appearing once a server starts reporting
+    // a rate, or the statistics block wrapping into more lines. The View menu
+    // path (ApplyHeightAdjustment) is not involved there, and without this the
+    // sizer is left with less space than its children need: it then squeezes
+    // the newest rows to zero height, so the bottom graphs disappear while the
+    // caption is still a normal size.
+    void SyncHeightToContent();
+
     // Adds the CPU fan chart to the CPU Temp row when the fan sensor starts
     // reporting data: it can appear only after the UI was built, and the web
     // dashboard already shows its Fan cell as soon as fan_rpm > 0.
