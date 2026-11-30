@@ -229,6 +229,47 @@ static int JsonCountKeyTrue(const std::string& j, const char* key)
     return n;
 }
 
+// Counts `"key": [ ... ]` occurrences whose array is NOT empty. LM Studio
+// pretty prints its model list ("loaded_instances": [],), so counting the key
+// itself would report every registered model as loaded; the array is filled
+// only while the model actually sits in the runtime. When `first` is given it
+// receives the position just after the '[' of the first non-empty array, or
+// npos when there is none.
+static int JsonCountNonEmptyArray(const std::string& j, const char* key,
+                                  size_t* first = nullptr)
+{
+    const std::string pat = std::string("\"") + key + "\"";
+    int n = 0;
+    size_t pos = 0;
+    if (first) *first = std::string::npos;
+    while ((pos = j.find(pat, pos)) != std::string::npos)
+    {
+        size_t k = pos + pat.size();
+        while (k < j.size() && (j[k] == ' ' || j[k] == '\t' ||
+                                j[k] == '\r' || j[k] == '\n')) ++k;
+        if (k < j.size() && j[k] == ':')
+        {
+            ++k;
+            while (k < j.size() && (j[k] == ' ' || j[k] == '\t' ||
+                                    j[k] == '\r' || j[k] == '\n')) ++k;
+            if (k < j.size() && j[k] == '[')
+            {
+                ++k;
+                size_t open = k;
+                while (k < j.size() && (j[k] == ' ' || j[k] == '\t' ||
+                                        j[k] == '\r' || j[k] == '\n')) ++k;
+                if (k < j.size() && j[k] != ']')
+                {
+                    ++n;
+                    if (first && *first == std::string::npos) *first = open;
+                }
+            }
+        }
+        pos += pat.size();
+    }
+    return n;
+}
+
 // Keeps only the file name of a model path ("/m/models/x.gguf" or
 // "C:\\m\\x.gguf" -> "x.gguf"); anything already short stays untouched.
 static std::string BaseName(const std::string& path)
@@ -1324,13 +1365,25 @@ void LlmMonitor::ProbePort(int port, PortState& st)
             if (rc == 1 && body.find("\"models\"") != std::string::npos)
             {
                 m.kind = "lmstudio";
-                std::string idv;
-                const size_t li = body.find("\"loaded_instances\"");
+                // loaded_instances is filled only for the models that are
+                // actually running; every registered model carries the key,
+                // so counting the key would show the catalog size instead.
+                size_t li = std::string::npos;
+                m.modelCount = JsonCountNonEmptyArray(body, "loaded_instances", &li);
                 if (li != std::string::npos)
                 {
-                    if (JsonFindString(body, "id", idv, li))
+                    // A model object identifies itself with "key" (and a
+                    // human "display_name") ABOVE its loaded_instances array.
+                    // Searching forward from the array - as an earlier version
+                    // did for "id" - lands in the NEXT model instead.
+                    std::string idv;
+                    const size_t kp = body.rfind("\"key\"", li);
+                    const size_t dp = body.rfind("\"display_name\"", li);
+                    if (kp != std::string::npos && JsonFindString(body, "key", idv, kp))
                         m.model = idv;
-                    m.modelCount = JsonCount(body, "\"loaded_instances\"");
+                    else if (dp != std::string::npos &&
+                             JsonFindString(body, "display_name", idv, dp))
+                        m.model = idv;
                     long long v = 0;
                     if (JsonFindInt(body, "context_length", v, li) && v >= 0)
                         m.nCtx = static_cast<int>(v);
