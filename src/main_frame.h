@@ -199,11 +199,16 @@ private:
     // caption is still a normal size.
     void SyncHeightToContent();
 
-    // Session average of the summed Tokens/s readings, kept next to the strip
-    // so the GUI can print "gen <current> avg <mean>" without re-walking the
-    // 60-point chart buffer (which drops old samples on purpose).
+    // Session average of the summed Tokens/s readings, shown by the strip
+    // header ("Tokens/s 35.3 t/s avg 35.2") without re-walking the 60-point
+    // chart buffer (which drops old samples on purpose).
     double      m_llmTokSum = 0.0;
     long long   m_llmTokN   = 0;
+
+    // Same average per server (key: kind@port), so an LLM row can never print
+    // another server's average.
+    struct LlmAvg { double sum = 0.0; long long n = 0; };
+    std::map<std::string, LlmAvg> m_llmAvg;
 
     // Adds the CPU fan chart to the CPU Temp row when the fan sensor starts
     // reporting data: it can appear only after the UI was built, and the web

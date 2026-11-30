@@ -50,6 +50,14 @@ void GraphPanel::AddPoint(double value)
     Refresh();
 }
 
+void GraphPanel::SetExtraReadout(const wxString& text)
+{
+    // Redraw only on a real change: the LLM timer calls this every second.
+    if (m_extraReadout == text) return;
+    m_extraReadout = text;
+    Refresh();
+}
+
 void GraphPanel::Clear()
 {
     m_data.clear();
@@ -188,6 +196,16 @@ void GraphPanel::OnPaint(wxPaintEvent& /*evt*/)
             const wxString value = FormatValue(lastValue) + sep + m_yLabel;
             gdc.SetTextForeground(alarm ? wxColour(255, 0, 0) : wxColour(255, 255, 255));
             gdc.DrawText(value, 8 + titleExtent.GetWidth() + 6, 3);
+            if (!m_extraReadout.empty())
+            {
+                // Dim tail after the readout (the Tokens/s strip shows the
+                // session average of its own samples here).
+                const wxSize valueExtent = gdc.GetTextExtent(value);
+                gdc.SetTextForeground(wxColour(170, 170, 170));
+                gdc.DrawText(m_extraReadout,
+                             8 + titleExtent.GetWidth() + 6 +
+                             valueExtent.GetWidth() + 6, 3);
+            }
         }
         else
         {

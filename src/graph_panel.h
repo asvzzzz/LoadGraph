@@ -41,6 +41,12 @@ public:
     // Append a new data point. Older points are discarded to keep history at kGraphHistorySize.
     void AddPoint(double value);
 
+    // Extra text appended to the header readout, after the value and dimmed
+    // (the LLM Tokens/s strip shows "avg 35.2" there - the average is not a
+    // point of the plotted series, so only the caller knows it). Pass an empty
+    // string to remove it.
+    void SetExtraReadout(const wxString& text);
+
     // Clear the buffer (called on start or reset).
     void Clear();
 
@@ -85,6 +91,8 @@ private:
 
     wxString  m_title;
     wxString  m_yLabel;
+    // Dim text shown after the header value (see SetExtraReadout).
+    wxString  m_extraReadout;
     std::vector<double> m_data;
     wxSize  m_clientSize;
 

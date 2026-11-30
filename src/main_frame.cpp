@@ -1182,8 +1182,17 @@ void MainFrame::OnTimer(wxTimerEvent&)
 			if (!info.empty()) info += "\n";
 			info += wxString::FromUTF8(l.kind.c_str())
 			      + wxString::Format(" @%d", l.port);
+			// A server that publishes loaded-model counts and says "none" is
+			// describing a stopped engine (Unsloth Studio keeps its UI port
+			// open after unloading the model: /props reports only its endpoint
+			// map, /metrics answers 503). Naming that state is worth more than
+			// an empty cell, and it also explains the missing rate, so the
+			// "tps not exposed" hint below is skipped for such a row.
+			const bool noModel = (l.kind == "unsloth" && l.modelCount == 0);
 			if (!l.model.empty())
 				info += " | " + wxString::FromUTF8(l.model.c_str());
+			else if (noModel)
+				info += " | model unloaded";
 			if (l.modelCount > 1)
 				info += wxString::Format(" +%d more", l.modelCount - 1);
 			if (l.nCtx >= 0)
@@ -1220,22 +1229,33 @@ void MainFrame::OnTimer(wxTimerEvent&)
 			// closes, so 0 at that moment means "not yet measured".
 			if (l.genTokPerSec >= 0.0)
 			{
-				if (l.genTokPerSec == 0.0 && l.generating)
-					info += " | gen measuring";
-				else
-					info += wxString::Format(" | gen %.1f t/s", l.genTokPerSec);
-				// Session average of the readings (see the Tokens/s strip):
-				// printed next to the current rate, and only from the second
-				// reading on, so a fresh average of one sample is not passed
-				// off as a trend.
-				if (m_llmTokN >= 2)
-					info += wxString::Format("  avg %.1f", m_llmTokSum / m_llmTokN);
+				// One accumulator pair per server: a row must never print
+				// another server's average (key kind@port, the same identity
+				// the HTTP API and the web card use).
+				const std::string key = l.kind + "@" + std::to_string(l.port);
+				LlmAvg& a = m_llmAvg[key];
+				a.sum += l.genTokPerSec;
+				++a.n;
+				// "gen <current>, avg <mean of this server's readings> t/s" -
+				// the average is over the readings themselves, the same series
+				// the Tokens/s strip plots, and it is printed only from the
+				// second reading on so a single sample is not a trend.
+				const bool measuring = (l.genTokPerSec == 0.0 && l.generating);
+				const bool hasAvg    = (a.n >= 2);
+				wxString seg = " | gen";
+				if (measuring) seg += " measuring";
+				else           seg += wxString::Format(" %.1f", l.genTokPerSec);
+				if (hasAvg)    seg += wxString::Format(", avg %.1f", a.sum / a.n);
+				// The unit belongs at the end of the pair, and is left out of
+				// a bare "measuring" (there is no number to attach it to).
+				if (!measuring || hasAvg) seg += " t/s";
+				info += seg;
 			}
 			if (l.promptTokPerSec > 0.0)
 				info += wxString::Format(" | prompt %.0f t/s", l.promptTokPerSec);
 			else if (l.promptTokPerSec >= 0.0)
 				info += " | prompt idle";
-			else if (l.kind != "llama-server")
+			else if (l.kind != "llama-server" && !noModel)
 				info += " | tps not exposed";
 			if (l.gpuPct >= 0.0)
 				info += wxString::Format(" | GPU %.0f%%", l.gpuPct);
@@ -1330,12 +1350,19 @@ void MainFrame::OnTimer(wxTimerEvent&)
 					}
 				}
 				m_llmTokGraph->AddPoint(sumGen);
+				// Same average over the same samples the strip plots, shown in
+				// its header like the web label "Tokens/s 35.3 t/s avg 35.2".
+				m_llmTokGraph->SetExtraReadout(
+					(m_llmTokN >= 2)
+						? wxString::Format("avg %.1f", m_llmTokSum / m_llmTokN)
+						: wxString());
 			}
 			else if (m_llmTokGraph->IsShown())
 			{
 				// Servers exist but none reports a rate (no --metrics): the
 				// chart tracks 0 so idle is visible, matching the web card.
 				m_llmTokGraph->AddPoint(0.0);
+				m_llmTokGraph->SetExtraReadout(wxString());
 			}
 		}
 		if (m_llmGpuGraph)

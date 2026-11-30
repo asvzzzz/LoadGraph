@@ -428,15 +428,12 @@ static std::string BuildFrame(const CpuMetrics& cpu, const RamMetrics& ram,
     // exact only when the server exposes them (llama.cpp --metrics); for
     // Ollama / LM Studio only the loaded model is shown, never an estimate.
     {
-        // Session averages of the generated rate. A pair of accumulators per
-        // server, keyed by kind+port, so a row can never show another server's
+        // Session averages of the generated rate: one pair of accumulators per
+        // server, keyed by kind@port, so a row can never show another server's
         // average (a static inside this loop would be ONE object for the whole
-        // process, not one per row). The shared pair only decides whether the
-        // session has gathered enough readings to speak of an average at all.
+        // process, not one per row).
         struct LlmAvg { double sum = 0.0; long long n = 0; };
         static std::map<std::string, LlmAvg> s_llmAvg;
-        static double s_llmSumAll = 0.0;
-        static long long s_llmNAll = 0;
         const std::vector<LlmData> llms = MetricsGetLlm();
         for (const auto& l : llms)
         {
@@ -457,38 +454,56 @@ static std::string BuildFrame(const CpuMetrics& cpu, const RamMetrics& ram,
                 // One window per server: this row's own readings, plus the
                 // shared count for the "enough readings" decision. Printed from
                 // the second reading on, so one sample is not shown as a trend.
-                LlmAvg& a = s_llmAvg[hdr];
+                // One accumulator pair per server, keyed by the monitor's row
+                // identity (kind@port). The header string cannot be the key: it
+                // grows an " x<N>" suffix when the loaded model count changes,
+                // which would silently restart that row's average.
+                LlmAvg& a = s_llmAvg[l.kind + "@" + std::to_string(l.port)];
                 a.sum += l.genTokPerSec;
                 ++a.n;
-                s_llmSumAll += l.genTokPerSec;
-                ++s_llmNAll;
-                if (l.genTokPerSec == 0.0 && l.generating)
+                // "gen <current>, avg <mean> t/s" - same shape as the GUI line
+                // and the web card; the average is printed from the second
+                // reading on so one sample is not shown as a trend.
+                const bool measuring = (l.genTokPerSec == 0.0 && l.generating);
+                const bool hasAvg    = (a.n >= 2);
+                if (measuring)
+                {
                     // A rate of 0 while a request is running means the server
                     // has not measured a completion yet, not that the model is
                     // idle (llama.cpp and Strata publish throughput when the
                     // completion closes).
-                    out += cDim + " measuring" + cReset;
+                    out += cDim + "  measuring" + cReset;
+                }
                 else
                 {
-                    snprintf(tmp, sizeof(tmp), "%7.1f t/s", l.genTokPerSec);
+                    snprintf(tmp, sizeof(tmp), "%7.1f", l.genTokPerSec);
                     out += cLlm + std::string(tmp) + cReset;
-                    if (s_llmNAll >= 2 && a.n >= 2)
-                    {
-                        char ab[32];
-                        snprintf(ab, sizeof(ab), "  avg %.1f", a.sum / a.n);
-                        out += cDim + ab + cReset;
-                    }
                 }
+                if (hasAvg)
+                {
+                    char ab[48];
+                    snprintf(ab, sizeof(ab), ", avg %.1f", a.sum / a.n);
+                    out += cDim + std::string(ab) + cReset;
+                }
+                if (!measuring || hasAvg)
+                    out += cLlm + " t/s" + cReset;
             }
             else
             {
                 // The hint differs: llama.cpp needs a startup flag the user
-                // controls; other products simply have no rate endpoint.
+                // controls; other products simply have no rate endpoint. A
+                // server that publishes loaded-model counts and says "none"
+                // has its engine stopped (Unsloth Studio unloads the model and
+                // keeps its UI port answering), which is the real reason no
+                // rate exists right now - so that is what gets printed.
                 if (l.kind == "llama-server")
                     out += "\n" + cDim + "    Gen      N/A (start llama-server with --metrics)";
+                else if (l.kind == "unsloth" && l.modelCount == 0)
+                    out += "\n" + cDim + "    Gen      N/A (no model loaded)";
                 else
                     out += "\n" + cDim + "    Gen      N/A (server exposes no rate API)";
-                if (l.kind != "llama-server")
+                if (l.kind != "llama-server" &&
+                    !(l.kind == "unsloth" && l.modelCount == 0))
                     out += "\n" + cDim + "    prompt   N/A (no metrics endpoint)";
             }
 
@@ -528,6 +543,12 @@ static std::string BuildFrame(const CpuMetrics& cpu, const RamMetrics& ram,
                 // Trim a long model id to keep the frame narrow.
                 std::string m = (l.model.size() > 40) ? l.model.substr(0, 40) + "..." : l.model;
                 out += "\n" + cDim + "    Model  " + m + cReset;
+            }
+            else if (l.kind == "unsloth" && l.modelCount == 0)
+            {
+                // The vendor is there, its engine is not: the model list says
+                // no model is loaded.
+                out += "\n" + cDim + "    Model  (none loaded)" + cReset;
             }
 
             // Owning process and its GPU attribution (WDDM counters on

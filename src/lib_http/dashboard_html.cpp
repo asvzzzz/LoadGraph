@@ -267,8 +267,9 @@ let fanChart      = null;
 let totalPowerChart = null;
 let llmGpuChart   = null;   // summed LLM-process GPU % (fixed-height strip)
 let llmTokChart   = null;   // summed generated tokens/s (fixed-height strip)
-let llmTokSum = 0;          // session average of those readings, like the GUI
-let llmTokN = 0;            // prints "gen <current> avg <mean>"
+let llmTokSum = 0;          // session average of those readings: the strip label
+let llmTokN = 0;            // shows "Tokens/s <sum> t/s avg <mean>"
+let llmAvg = {};            // per-server session averages, key "kind@port"
 let llmCardHtml   = null;   // last HTML updateLlm() wrote into the card
 let llmStripColors = false; // label palette custom properties applied once
 
@@ -577,6 +578,11 @@ function llmRow(s) {
       // server has loaded, not which model it is.
       if (s.model_count > 1) mo += ' +' + (s.model_count - 1) + ' more';
       parts.push('<span class="llm-model">' + mo + '</span>');
+  } else if (s.kind === 'unsloth' && s.model_count === 0) {
+      // Studio answers on its UI port after it stops the engine, and its model
+      // list says nothing is loaded. Naming that is the honest row: the "gen
+      // N/A" cell next to it has no rate because there is no model.
+      parts.push('<span class="llm-model">model unloaded</span>');
   }
   if (s.ctx >= 0) {
       // Compact "used/total", no percent: it is the quotient of the two printed
@@ -591,12 +597,21 @@ function llmRow(s) {
       parts.push(cell('slots', (s.slots_busy >= 0 ? s.slots_busy : '?') +
                                 '/' + s.slots_total, null));
   if (s.gen_tok_s >= 0) {
+      // "gen <current>, avg <mean> t/s" - the average belongs to this server
+      // only (its own readings, the same series the Tokens/s strip samples),
+      // and appears from the second reading on so a single sample is not
+      // shown as a trend. Same shape as the GUI statistics line.
+      var acc = llmAvg[s.kind + '@' + s.port];
+      var hasAvg = !!(acc && acc.n >= 2);
+      var avgNum = hasAvg ? (acc.sum / acc.n).toFixed(1) : '';
       // A busy server that has not measured a completion yet legitimately
       // reports 0 throughput - say what is happening instead of "0.0 t/s".
       if (s.gen_tok_s === 0 && s.generating)
-          parts.push(cell('gen measuring', null, null));
+          parts.push(hasAvg ? cell('gen measuring, avg', avgNum, 't/s')
+                            : cell('gen measuring', null, null));
       else
-          parts.push(cell('gen', s.gen_tok_s.toFixed(1), 't/s'));
+          parts.push(cell('gen', s.gen_tok_s.toFixed(1) +
+                          (hasAvg ? ', avg ' + avgNum : ''), 't/s'));
   } else {
       parts.push(cell('gen N/A' +
                       (s.kind === 'llama-server' ? ' (needs --metrics)' : ''),
@@ -645,7 +660,15 @@ function updateLlm(d) {
       } else if (arr[i].gpu_percent >= 0) {
           gpuFlat = (gpuFlat < 0 ? 0 : gpuFlat) + arr[i].gpu_percent;
       }
-      if (arr[i].gen_tok_s >= 0) { tokSum += arr[i].gen_tok_s; anyRate = true; }
+      if (arr[i].gen_tok_s >= 0) {
+          tokSum += arr[i].gen_tok_s; anyRate = true;
+          // Per-server average, accumulated here where this server's reading
+          // is sampled once per update (the same sequence the row prints).
+          var akey = arr[i].kind + '@' + arr[i].port;
+          var acc  = llmAvg[akey];
+          if (!acc) { acc = { sum: 0, n: 0 }; llmAvg[akey] = acc; }
+          acc.sum += arr[i].gen_tok_s; ++acc.n;
+      }
   }
   // Session average, accumulated exactly where the strip's sample is produced
   // (once per updateLlm call): the number in the card and the curve in the
