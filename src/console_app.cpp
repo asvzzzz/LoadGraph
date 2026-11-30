@@ -472,17 +472,11 @@ static std::string BuildFrame(const CpuMetrics& cpu, const RamMetrics& ram,
             }
             if (l.nCtx >= 0)
             {
-                // "used / total  pct" when the server says how full the window
-                // is, the bare limit otherwise.
+                // "used/total" when the server says how full the window is, the
+                // bare limit otherwise. Same compact shape as the GUI line.
                 std::string ctxTxt;
                 if (l.ctxUsed >= 0)
-                {
-                    const int pct = (l.nCtx > 0)
-                        ? (int)(((long long)l.ctxUsed * 100 + l.nCtx / 2) / l.nCtx)
-                        : 0;
-                    ctxTxt = TokensK(l.ctxUsed) + " / " + TokensK(l.nCtx) +
-                             "  " + std::to_string(pct) + "%";
-                }
+                    ctxTxt = TokensK(l.ctxUsed) + "/" + TokensK(l.nCtx);
                 else ctxTxt = TokensK(l.nCtx);
                 out += "\n" + cGpuVram + "    Ctx    " + cReset + ctxTxt;
             }

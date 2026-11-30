@@ -1190,16 +1190,13 @@ void MainFrame::OnTimer(wxTimerEvent&)
 			{
 				// Fill first, size second, like the Strata monitor: the number
 				// that matters is how much of the window is busy, not the limit.
+				// No percent - it is the quotient of the two printed numbers,
+				// and the compact "used/total" shape is what the user reads off.
+				// Concatenated rather than printf("%s", wxString): the wide and
+				// narrow builds of wx disagree on what %s expects.
 				if (l.ctxUsed >= 0)
-				{
-					const long long pct = (l.nCtx > 0)
-						? ((long long)l.ctxUsed * 100 + l.nCtx / 2) / l.nCtx : 0;
-					// Concatenated rather than printf("%s", wxString): the wide
-					// and narrow builds of wx disagree on what %s expects.
-					info += " | ctx " + FormatTokensK(l.ctxUsed) + " / " +
-					        FormatTokensK(l.nCtx) +
-					        wxString::Format("  %d%%", (int)pct);
-				}
+					info += " | ctx " + FormatTokensK(l.ctxUsed) +
+					        "/" + FormatTokensK(l.nCtx);
 				else
 					info += " | ctx " + FormatTokensK(l.nCtx);
 			}

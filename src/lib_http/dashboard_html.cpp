@@ -54,6 +54,10 @@ static const char* kHtmlPageHead = R"(<!DOCTYPE html>
   .llm-name { color: var(--c-llm, #03a9f4); font-weight: bold; font-size: 13px; }
   .llm-metric { color: #e0e0e0; white-space: nowrap; }
   .llm-metric b { color: var(--c-llm, #03a9f4); }
+  /* " | " between the metric cells, like the statistics line in the GUI
+     window. Part of the style, not of the cached card markup, and it does not
+     reach innerText, so the numbers stay copyable. */
+  .llm-metric + .llm-metric::before { content: '| '; color: #55617e; }
   .llm-model { color: #9aa0b4; white-space: nowrap; overflow: hidden;
                text-overflow: ellipsis; max-width: 100%; }
   .llm-sep { flex-basis: 100%; height: 0; }
@@ -552,41 +556,54 @@ function fmtTok(n) {
   return Math.round(n / 1024) + 'k';
 }
 
+// One metric cell of the LLM card: label, optional emphasized value, separated
+// from the neighbour by " | " - the same shape (and the same order) as the
+// statistics line in the GUI window.
+function cell(label, val, unit) {
+  var s = '<span class="llm-metric">' + label;
+  if (val !== null) s += ' <b>' + val + '</b>';
+  if (unit) s += ' ' + unit;
+  return s + '</span>';
+}
+
 function llmRow(s) {
   var parts = [];
   parts.push('<span class="llm-name">' + esc(s.kind) + ' @' + s.port + '</span>');
-  if (s.gen_tok_s >= 0)
-      parts.push('<span class="llm-metric">gen <b>' + s.gen_tok_s.toFixed(1) + '</b> tps</span>');
-  else
-      parts.push('<span class="llm-metric">gen N/A' +
-                 (s.kind === 'llama-server' ? ' (needs --metrics)' : '') + '</span>');
-  if (s.prompt_tok_s > 0)
-      parts.push('<span class="llm-metric">prompt <b>' + s.prompt_tok_s.toFixed(0) + '</b> tps</span>');
-  else if (s.prompt_tok_s === 0)
-      parts.push('<span class="llm-metric">prompt idle</span>');
+  if (s.model) {
+      var mo = esc(s.model);
+      // "+N more" stays inside the model cell: it says how many models the
+      // server has loaded, not which model it is.
+      if (s.model_count > 1) mo += ' +' + (s.model_count - 1) + ' more';
+      parts.push('<span class="llm-model">' + mo + '</span>');
+  }
   if (s.ctx >= 0) {
-      // Fill first, size second - the order the Strata monitor uses: a third of
-      // the window busy reads as "156k / 512k 30%" instead of a bare limit.
-      var ctxTxt = (s.ctx_used >= 0)
-          ? fmtTok(s.ctx_used) + ' / ' + fmtTok(s.ctx) +
-            ' ' + Math.round(s.ctx_used * 100 / s.ctx) + '%'
-          : fmtTok(s.ctx);
-      parts.push('<span class="llm-metric">ctx <b>' + ctxTxt + '</b></span>');
+      // Compact "used/total", no percent: it is the quotient of the two printed
+      // numbers. 1k = 1024 tokens, the notation the vendors' screens use.
+      parts.push(cell('ctx', (s.ctx_used >= 0)
+                            ? fmtTok(s.ctx_used) + '/' + fmtTok(s.ctx)
+                            : fmtTok(s.ctx), null));
   }
   if (s.slots_total >= 0)
       // Some servers name the slot count without saying how many are busy
       // (LM Studio): the busy side shows "?" instead of a made-up 0.
-      parts.push('<span class="llm-metric">slots ' +
-                 (s.slots_busy >= 0 ? s.slots_busy : '?') + '/' + s.slots_total + '</span>');
+      parts.push(cell('slots', (s.slots_busy >= 0 ? s.slots_busy : '?') +
+                                '/' + s.slots_total, null));
+  if (s.gen_tok_s >= 0)
+      parts.push(cell('gen', s.gen_tok_s.toFixed(1), 't/s'));
+  else
+      parts.push(cell('gen N/A' +
+                      (s.kind === 'llama-server' ? ' (needs --metrics)' : ''),
+                      null, null));
+  if (s.prompt_tok_s > 0)
+      parts.push(cell('prompt', s.prompt_tok_s.toFixed(0), 't/s'));
+  else if (s.prompt_tok_s === 0)
+      parts.push(cell('prompt idle', null, null));
   if (s.gpu_percent >= 0)
-      parts.push('<span class="llm-metric">gpu <b>' + s.gpu_percent.toFixed(0) + '%</b></span>');
+      parts.push(cell('GPU', s.gpu_percent.toFixed(0), '%'));
   if (s.vram_bytes >= 0)
-      parts.push('<span class="llm-metric">vram <b>' + (s.vram_bytes / (1024*1024*1024)).toFixed(1) + ' GB</b></span>');
-  if (s.model) {
-      var mo = esc(s.model);
-      if (s.model_count > 1) mo += ' +' + (s.model_count - 1) + ' more';
-      parts.push('<span class="llm-model">' + mo + '</span>');
-  }
+      parts.push(cell('VRAM', (s.vram_bytes / (1024*1024*1024)).toFixed(1), 'GB'));
+  // The separator lives in CSS (.llm-row .llm-metric + .llm-metric), so the
+  // cached card markup comparison in updateLlm() never has to care about it.
   return '<div class="llm-row">' + parts.join('') + '</div>';
 }
 
