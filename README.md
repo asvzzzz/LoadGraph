@@ -38,6 +38,104 @@ LoadGraph solves this: **all metrics for all GPUs are visible at once in a singl
 - **CPU Power (W)** — real RAPL counter on Linux, or LHM/OpenHardwareMonitor WMI sensor on Windows, or idle-floor estimate as last fallback
 - **Total Power (W)** — CPU + all GPUs summed; fixed 0..1000 W scale with 5 ticks
 - **Uptime** — system boot time displayed as `YY:MM:DD HH:MI:SS` or `<N> s` for fresh boots
+- **LLM section** — one line per detected local inference server (model, context fill, slots, tokens/s, GPU, VRAM) plus two strips: **Tokens/s** (summed over all servers) and **LLM GPU %** (the busiest adapter those servers' processes use). See [Local LLM Monitor](#local-llm-monitor)
+
+## Local LLM Monitor
+
+LoadGraph finds the inference servers running on this machine and shows what *they* report about themselves: which model is loaded, how full the context window is, how many parallel slots are busy, tokens/s for generation and for prompt processing, and the GPU/VRAM their process tree charges.
+
+Everything is read with **read-only HTTP `GET` requests to `127.0.0.1`**. Nothing is sent to a remote host, no inference or management endpoint is ever called (no `POST`, no model load/unload, no config write), and the answer bodies are capped at 256 KiB. The collector runs in its own thread with a `300 ms` connect and `400 ms` I/O timeout per request, so a hung server cannot stall the UI.
+
+### What is detected
+
+| Vendor | Recognized by | What it yields |
+|---|---|---|
+| llama.cpp (`llama-server`) | `GET /props` containing `model_path` / `default_generation_settings` | model, `n_ctx`, total slots, slots busy (`GET /slots`), throughput (`GET /metrics`, needs the server started with `--metrics`) |
+| Unsloth Studio | the same llama.cpp surface, tagged `"build_info":"unsloth-studio/<version>"` | as above; the row keeps the vendor name |
+| Ollama | `GET /api/ps` containing `"models"` | loaded models and their context only - Ollama publishes no throughput |
+| LM Studio | `GET /api/v1/models` (0.3.x, `loaded_instances`), older builds `GET /api/v0/models` (`"state":"loaded"`) | loaded model, `context_length`, `config.parallel` as the slot total; no throughput |
+| Strata | `GET /v1/models` containing `"owned_by":"strata"`, live data from `GET /api/monitor` | model, `maxTokens`, `outputTps` / `promptTps`, engine phase |
+
+A port classified on an earlier sweep is probed at **its own vendor endpoint first**. That is not cosmetic: several products log every unknown path as an error in their own output (LM Studio answers any path with HTTP 200 plus `[ERROR] Unexpected endpoint or method`), and a full chain every 3 s would bury their logs. The hint is dropped as soon as the vendor stops recognizing itself on that endpoint, so a replaced server is reclassified on the next sweep.
+
+Cadence, per port: the full probe chain runs every **3 s** for a server that answers and every **30 s** for a silent one; a **1 s** pass refreshes only the throughput; the listening process (and its descendants) is resolved every **5 s** on Windows and **60 s** on Linux; the auto-discovered port list is re-enumerated every **10 s** and vendor keys re-read every **30 s**. One sweep touches at most 32 ports.
+
+### Reading a server line
+
+The GUI statistics line, the console frame and the web card print the same fields in the same order, separated by ` | `:
+
+```
+strata @47831 | Qwen3.8-Flash-Next IQ3_S | ctx 176k/512k | gen 61.3, avg 8.2 t/s | prompt 54 t/s | GPU 12% | VRAM 40.7 GB
+unsloth @8888 | Qwen2.5-Coder-3B-GGUF | ctx 8k | slots 0/4 | gen 20.0, avg 33.3 t/s | prompt idle | GPU 0% | VRAM 2.4 GB
+lmstudio @1234 | model unloaded | tps not exposed | GPU 0% | VRAM 1.8 GB
+```
+
+| Field | Meaning |
+|---|---|
+| `kind @port` | vendor and the loopback port it answers on |
+| model name | the loaded model; `model unloaded` when the vendor publishes loaded-model counts and says "none" (its engine is stopped - the UI port keeps answering) |
+| `+N more` | how many additional models the server has loaded |
+| `ctx used/total` | context fill / window size, in tokens with **1k = 1024** (`524288` prints as `512k`); the bare size when the server does not report the fill |
+| `slots busy/total` | parallel slots (`llama.cpp` `-np`, LM Studio `config.parallel`); `?/N` when the total is known but the busy count is not published |
+| `gen`, `avg` | generated tokens/s right now, and the mean over the readings in which this server actually generated. `gen measuring` while a request runs and no rate has been measured yet |
+| `prompt` | prompt-processing tokens/s; `prompt idle` is a *measured* idle, not a missing value |
+| `GPU`, `VRAM` | utilization and charged video memory of the server's process tree (see [Attribution](#attribution)) |
+
+`N/A` (internally `-1`) means "this server does not publish that value", `0` means "published, and the value is zero". Nothing is ever estimated to fill a gap - a server without a throughput API simply has no `gen` field.
+
+### Throughput: what the servers really publish
+
+- **llama.cpp / Unsloth Studio** - `/metrics` is served only when the server was started with `--metrics`. Its gauges `llamacpp:predicted_tokens_seconds` and `prompt_tokens_seconds` (the vendor's "Average throughput" label) are per-completion averages and read `0` *while a request is running*: the numbers move only as a completion closes. The monitor therefore derives the throughput of its own poll window from the cumulative counters, which is the engine's own measurement, not an extrapolation:
+
+  ```
+  gen    = d(llamacpp:tokens_predicted_total)      / d(llamacpp:tokens_predicted_seconds_total)
+  prompt = d(llamacpp:prompt_tokens_total)         / d(llamacpp:prompt_seconds_total)
+  ```
+
+  The denominator is measured generation time, so idle gaps do not drag the value down. The last measurement is held for 10 s (otherwise it would flash in a single one-second window), counters going backwards (a restarted server) reset the baseline, and the live `requests_processing` gauge marks the row as generating.
+- **Strata** - `GET /api/monitor` publishes `outputTps` / `promptTps` for the engine the host supervises. For an engine started outside that host the fill is taken from the newest `requests[]` entry instead, and a finished entry keeps its numbers for 10 s. A host that serves the same API on two listeners (a UI proxy and the raw API port) produces one row, not two: rows sharing the vendor and the listening pid are collapsed.
+- **Ollama / LM Studio** - no throughput endpoint exists; the rate stays `N/A` and the GPU column is the activity signal instead.
+
+### Attribution
+
+GPU utilization and VRAM per server are attributed to the **process tree of the listening socket owner** (an HTTP front process rarely loads the model itself: LM Studio spawns `llama-server`, Strata serves through `node.exe` and runs a separate engine), plus engine processes found by image path when they are started outside that tree.
+
+- **Windows** - the WDDM performance counters Task Manager itself uses (`\GPU Engine(*)\Utilization Percentage`, `\GPU Process Memory(*)\Local Usage`), so attribution covers anything routed through the graphics kernel (D3D, Vulkan, CUDA on WDDM) even where NVML reports no per-process data. Utilization is kept per adapter and reported as the busiest engine of the busiest adapter, so a process never exceeds the 0..100 scale of the GPU charts.
+- **Linux** - NVML process lists give the charged VRAM; the driver publishes no per-process utilization there, so `GPU` stays `N/A` rather than an estimate.
+
+These numbers describe what the OS charges to the server's processes. A model resident in VRAM is attributed even when idle; a utilization figure is a lower bound for engine work that the driver accounts elsewhere.
+
+### Configuration
+
+```jsonc
+{
+  "llm_enabled": true,
+  "llm_ports": "1234,8888",
+  "llm_api_key": "8888:sk-unsloth-xxxx,1234:sk-lm-yyyy",
+  "llm_auto": true
+}
+```
+
+- **`llm_enabled`** (default `true`) - master switch for the whole monitor. Like `llm_auto`, it is read when the collector is created, so changing it needs an application restart. The three **View** menu items (**LLM Statistics**, **LLM Tokens/s**, **LLM GPU %**) only hide parts of the section - they do not stop the probing. With nothing answering on the probed ports the section is empty anyway.
+- **`llm_ports`** - comma-separated ports to probe. The list is **additive**: it does not replace the built-in defaults `1234` (LM Studio), `8080/8081/9931` (llama.cpp), `11434` (Ollama), `5000/8000` (vLLM / text-generation-webui style). Manual entries are accepted until the probe list reaches 16 ports; auto-discovered listeners may grow it up to 32. Servers that pick a random port per run are covered by `llm_auto` rather than by editing this key.
+- **`llm_api_key`** - the Bearer token for servers that demand one, sent only to `127.0.0.1`. Two forms: a single global token, or **port-scoped** `PORT:KEY` entries separated by commas. Port-scoped entries win on their own port and are the right choice when several protected vendors run at once: a global key would be presented to every server, and vendors that log rejected tokens fill their own output with it. Stored in plaintext like `http_pass` - protect the config file with user/profile permissions.
+- **`llm_auto`** (default `true`) - two independent things. (1) *Ports*: every loopback `LISTEN` socket becomes a probe candidate (the port LoadGraph's own dashboard listens on is skipped), which is how a server on a dynamic port is found. (2) *Keys*: when no key is configured for a port, the token is read from the vendor's own state file - for Strata the public serving key from `~/.strata/data/state.json` (`apiKey`), mapped onto the ports whose listener runs from that vendor's install tree. Per-instance private keys are never read. Unsloth Studio keeps its key hashed inside a locked SQLite, so it has to be supplied manually as `8888:sk-...`; its identity is still recognized without a key through the marker file `~/.unsloth/studio/studio-<port>-<pid>.pid`. An auth wall on a keyless port is retried immediately after the listener is identified, so a server on a fresh port appears within seconds rather than after the 30 s key cadence.
+
+### Web dashboard, JSON and history
+
+The web card mirrors the GUI line cell by cell, and adds two strips with their own labels: `Tokens/s 61.3 avg 7.9` and `LLM GPU 52%`. The average shown there (and in each row) counts only the samples in which the server generated: a mean over idle readings would answer "what share of the run was spent generating" and would decay as 1/seconds while nothing runs.
+
+`GET /api/metrics` carries one object per server in the `llm` array:
+
+```jsonc
+{"kind":"strata","port":47831,"model":"Qwen3.8-Flash-Next IQ3_S","model_count":1,
+ "gen_tok_s":61.3,"prompt_tok_s":54.0,"ctx":524288,"ctx_used":180224,
+ "slots_busy":-1,"slots_total":-1,"generating":false,
+ "pid":52480,"gpu_percent":12.4,"vram_bytes":43724005376,"proc":"...node.exe",
+ "gpu_ad":{"luid_0x..._phys_0":12.4}}
+```
+
+Numeric fields use `-1` for N/A; `gpu_ad` (Windows only) holds the per-adapter utilization so the dashboard can merge several servers onto one card without exceeding 100 %. The `loadgraph.jsonl` history written by both builds repeats the same block once per 5 s snapshot under `llm` with the short names `kind, port, model, models, gen, prompt, ctx, ctx_used, slots_busy, slots_total, pid, gpu, vram, proc` (the instantaneous `generating` flag is not part of the history).
 
 ## Screenshots
 
@@ -56,7 +154,7 @@ Works on native Linux and inside WSL2 thanks to the GPU-PV bridge (NVML exposed 
 Enable with `"http_enabled": true` in `loadgraph.cfg` or toggle at runtime via **File -> HTTP server (port N)** (`Ctrl+H`) in the GUI — the choice is saved to `loadgraph.cfg`:
 
 - **`GET /`** — responsive HTML dashboard with live charts, mirrors the GUI layout. No dependencies — pure vanilla JS + Canvas.
-- **`GET /api/metrics`** — JSON endpoint exposing all current metrics (CPU load/temp/power, RAM, per-GPU stats, storage).
+- **`GET /api/metrics`** — JSON endpoint exposing all current metrics (CPU load/temp/power, RAM, per-GPU stats, storage, and the `llm` array of detected local inference servers - see [Local LLM Monitor](#local-llm-monitor)).
 - **`GET /favicon.ico`** — embedded favicon.
 
 All endpoints are protected with **HTTP Basic auth**. Login and password live in `loadgraph.cfg` as `"http_user": "load"` and `"http_pass": "graph"` (defaults `load` / `graph`). The browser prompts for credentials on the first visit; set `"http_auth": false` (or `"http_user": ""`) to serve the dashboard without a login. Credentials are captured when the server starts, so after editing them restart the server (`Ctrl+H` toggle or app restart). The password is stored in plaintext in the config file - protect it with user/profile permissions.
@@ -88,6 +186,7 @@ Features:
 - **Colored output** — reads colors from `loadgraph.cfg`; Windows uses WinAPI console colors, Linux uses ANSI escape sequences
 - **UTF-8 progress bars** — `█` block characters for the filled part, plain spaces for the empty part, on both platforms
 - **Optional HTTP server** — pass `-port 9115` to serve the web dashboard alongside the TTY display
+- **LLM server blocks** — one block per detected local inference server: a `Gen` progress bar with `gen, avg t/s` (or `measuring` / the reason for N/A), then `Prompt`, `Ctx`, `Slots`, `Model` and a `GPU` bar with charged VRAM. The bar scales to the fastest rate seen in the run, so a 5 tok/s and a 200 tok/s model both read sensibly. See [Local LLM Monitor](#local-llm-monitor)
 - **File logging** — writes `loadgraph.jsonl` snapshots to the config directory when `"log_file": true` in config (one snapshot every 5 s, one file per run: the first snapshot rewrites it); the same writer runs in the GUI build too
 
 ### Screenshots
@@ -237,6 +336,11 @@ All settings are stored in a single `loadgraph.cfg` JSON file, in the same per-u
   "http_pass": "graph",
   "http_auth": true,
   "http_log": true,
+  // Local LLM monitor - see [Local LLM Monitor](#local-llm-monitor)
+  "llm_enabled": true,
+  "llm_ports": "",
+  "llm_api_key": "",
+  "llm_auto": true,
   "log_file": false,
   "superio_fan": false,
   "superio_fan_channel": 0,
@@ -250,13 +354,14 @@ All settings are stored in a single `loadgraph.cfg` JSON file, in the same per-u
     "cpu_load": "76B900", "cpu_temp": "00bcd4", "cpu_power": "ffc107",
     "ram": "AEB4E1", "gpu_load": "e91e63", "gpu_temp": "00bcd4",
     "gpu_vram": "AEB4E1", "gpu_fan": "3154E1", "gpu_power": "ffc107",
-    "total_power": "ff5722"
+    "total_power": "ff5722", "llm": "03a9f4"
   },
   "backgrounds": {
     "page": "1a1a2e", "section": "16213e", "chart": "0f3460"
   },
   // View menu visibility state (persisted across sessions)
-  "view_menu": { "cpu_load": true, "ram": true, "gpu_temp": false, ... }
+  "view_menu": { "cpu_load": true, "ram": true, "gpu_temp": false,
+                 "llm_text": true, "llm": true, "llm_gpu": true, ... }
 }
 ```
 
@@ -286,32 +391,83 @@ channel that reacts while you touch a fan or load the CPU - run `tools/identify_
 (it starts the GUI and streams those lines with timestamps for a few minutes), unplug one
 connector at a time, see which fanN drops, then pin it here.
 
+The `llm_*` keys configure the local inference server monitor in full detail in
+[Local LLM Monitor](#local-llm-monitor); the short version: `llm_enabled` switches
+the section off entirely, `llm_ports` **adds** ports to the built-in default list
+(it does not replace it), `llm_api_key` holds the Bearer token(s) a server demands
+as `PORT:KEY` pairs or one global value, and `llm_auto` enables discovery of every
+loopback listener plus reading a vendor key from that vendor's own state file.
+Port-scoped entries are strongly preferred when more than one protected server
+runs: a global token is offered to every listener, and vendors log rejected
+tokens. Like `http_pass`, tokens are stored in plaintext - protect the config
+directory with user/profile permissions. Requests carry the token only over
+`127.0.0.1`, never to a remote address.
+
+The three LLM rows of the View menu persist under the keys `llm_text`
+(the statistics line), `llm` (Tokens/s strip) and `llm_gpu` (LLM GPU strip); the
+`llm` entry of `colors` sets their shared color.
+
 ## Architecture
 
 ```
 src/
   main.cpp                  # entry point, platform guards, SIGSEGV handler (Linux),
                             # --install-driver elevated helper mode, crash.log placement
-  console_app.cpp           # LoadGraphTTY — htop-like terminal UI + optional HTTP server
-  main_frame.{h,cpp}        # window: header + proportionally stretched graph rows, View menu toggle
-  graph_panel.{h,cpp}       # custom wxPanel, rendering via wxGraphicsContext
-  metrics_collector.{h,cpp} # base class: poll thread, 1000 ms interval, condition_variable stop
-  cpu_monitor.{h,cpp}       # Windows — PDH load, WMI thermal probe, MSR driver init, LHM/WMI power sensor, Super I/O (NCT679x) fan probe
-  cpu_monitor_linux.cpp     # Linux — /proc/stat (delta-method), /sys/class/thermal, RAPL power, hwmon CPU fan
-  ram_monitor.{h,cpp}       # Windows — GlobalMemoryStatusEx
-  ram_monitor_linux.cpp     # Linux — /proc/meminfo
-  gpu_monitor.{h,cpp}       # Windows — NVML primary + NVAPI fallback (GetDynamicPstates)
-  gpu_monitor_linux.cpp     # Linux — dlopen libnvidia-ml.so.1 (real symbol names)
-  amd_monitor.{h,cpp}       # AMD GPU — ADL2 (dynamic atiadlxx.dll) + DXGI VRAM on Windows, amdgpu sysfs/hwmon on Linux
-  ring0_msr.{h,cpp}         # WinRing0 DLL / kernel driver back-end, UAC elevation helpers, byte port I/O
-  msr_sensor.{h,cpp}        # MSR temperature reader: Tjmax decode, EnsureDriver prompt
-  power_table.{h,cpp}       # Static TDP table for Intel/AMD CPUs and NVIDIA GPUs (substring match)
-  theme.{h,cpp}             # Windows — Registry AppsUseLightTheme, dark palette cache
-  theme_linux.cpp           # Linux — GTK_THEME, XDG_CURRENT_DESKTOP, gsettings 30 s cache
-  app_config.h/cpp          # AppConfig struct + JSON parser/emitter for loadgraph.cfg
-  http_server.{h,cpp}       # cross-platform HTTP server + web dashboard HTML
-  logger.{h,cpp}            # file logger (loadgraph.log in the config directory, recreated on each start; stderr fallback on fopen fail)
+  app_signals.{h,cpp}       # POSIX shutdown-request bridge: the signal handler only records
+                            #   SIGINT/SIGTERM/SIGHUP, the GUI thread turns it into a normal
+                            #   window close so the regular cleanup path runs
+  console_app.cpp           # LoadGraphTTY - htop-like terminal UI + optional HTTP server
+  main_frame.{h,cpp}        # window: header + proportionally stretched graph rows, View menu
+                            #   toggles, the LLM statistics line and the two LLM strips, window
+                            #   height kept in step with the content
+  graph_panel.{h,cpp}       # custom wxPanel, rendering via wxGraphicsContext; the header
+                            #   readout can carry a dim extra value (the LLM Tokens/s average)
   platform.h                # PLATFORM_WINDOWS / PLATFORM_LINUX, ReadFileToString, mkdir -p helper
+  icon.rc, loadgraph.ico, ico_favicon.h  # application icon and the embedded dashboard favicon
+
+src/lib_config/
+  app_config.{h,cpp}        # AppConfig struct + JSON parser/emitter for loadgraph.cfg
+  color_utils.{h,cpp}       # hex color helpers shared by the UI and the console
+
+src/lib_sensors/
+  metrics_collector.{h,cpp} # base class: poll thread, 1000 ms interval, condition_variable stop
+  cpu_monitor.{h,cpp}       # Windows - PDH load, WMI thermal probe, MSR driver init,
+                            #           LHM/WMI power sensor, Super I/O (NCT679x) fan probe
+  cpu_monitor_linux.cpp     # Linux - /proc/stat (delta-method), /sys/class/thermal,
+                            #           RAPL power, hwmon CPU fan
+  ram_monitor.{h,cpp}       # Windows - GlobalMemoryStatusEx
+  ram_monitor_linux.cpp     # Linux - /proc/meminfo
+  gpu_monitor.{h,cpp}       # Windows - NVML primary + NVAPI fallback (GetDynamicPstates)
+  gpu_monitor_linux.cpp     # Linux - dlopen libnvidia-ml.so.1 (real symbol names)
+  gpu_proc_monitor.{h,cpp}  # per-process GPU attribution: PDH "GPU Engine" /
+                            #           "GPU Process Memory" on Windows, NVML process
+                            #           lists on Linux
+  llm_monitor.{h,cpp}       # the local LLM server monitor: loopback probe chain, vendor
+                            #   classification, Prometheus counter windows, auth key and
+                            #   auto-port discovery, per-server GPU/VRAM attribution
+  metrics_api.{h,cpp}       # the bridge every viewer reads: snapshot structs (LlmData and
+                            #   friends) copied out under the collector's mutex
+  storage_monitor.{h,cpp}   # storage devices: name, capacity and the estimated power of
+                            #   each, reported to the dashboard alongside the GPUs
+  msr_sensor.{h,cpp}        # MSR temperature reader: Tjmax decode, EnsureDriver prompt
+  power_table.{h,cpp}       # static TDP table for Intel/AMD CPUs and NVIDIA GPUs (substring)
+  amd_monitor.{h,cpp}       # AMD GPU - ADL2 (dynamic atiadlxx.dll) + DXGI VRAM on Windows,
+                            #           amdgpu sysfs/hwmon on Linux
+  ring0_msr.{h,cpp}         # WinRing0 DLL / kernel driver back-end, UAC elevation helpers,
+                            #           byte port I/O
+
+src/lib_http/
+  http_server.{h,cpp}       # cross-platform HTTP server, Basic auth, Host guard, access log
+  dashboard_html.{h,cpp}    # the dashboard page: layout, CSS and the vanilla-JS updater
+
+src/lib_logger/
+  logger.{h,cpp}            # loadgraph.log in the config directory, recreated on each start
+  jsonl_log.{h,cpp}         # loadgraph.jsonl 5 s metric snapshots (GUI and TTY)
+
+src/lib_theme/
+  theme.{h,cpp}             # Windows - Registry AppsUseLightTheme, dark palette cache
+  theme_linux.cpp           # Linux - GTK_THEME, XDG_CURRENT_DESKTOP, gsettings 30 s cache
+  console_colors.{h,cpp}    # LoadGraphTTY palette from the config colors
 ```
 
 ### Key design decisions
@@ -322,12 +478,23 @@ src/
 - **Driver lifecycle**: `Open()` tries DLL first, then kernel device, then known service, then registers from `.sys`. `Close()` does *not* stop or delete services — the driver stays installed across runs (the DEMAND_START service survives without requiring reinstall; the driver itself is loaded on first use).
 - **UAC elevation** is one-shot: the helper process installs/starts the service and exits; subsequent non-elevated launches reuse the running service.
 - **GPU TDP table** matches by substring with longer patterns first (e.g. `"RTX A4000"` before `"A40"`) to avoid shadowing.
+- **LlmMonitor derives from MetricsCollector** but keeps its own per-port TTLs: the full probe chain runs every 3 s, while a 1 s pass refreshes only the throughput of already classified servers. Rows are published as soon as their port answers, so a server shows up in ~5 s instead of waiting for a full sweep.
+- **Sticky vendor classification** - a port already identified is probed at its own endpoint only. Foreign probes are not free: LM Studio (and others) log every unknown path as an error in the user's own output, and a rejected token is logged too.
+- **No number is ever invented** - `-1` means the server does not publish the value, `0` means it published zero, `?` means the total is known while the busy side is not. Throughput is a ratio of the engine's own counters, never an extrapolation over wall time.
+- **Bounded work per sweep** - per-request timeouts (300 ms connect / 400 ms I/O), 256 KiB body cap, at most 32 ports, keys and port lists refreshed on their own cadence, so the monitor stays far below 1 % CPU while polling once a second.
 
 ## Known limitations
 
 - **AMD GPU (Windows)** — metrics come from ADL2 (`atiadlxx.dll` / `atiadlxy.dll`, loaded dynamically): load and clocks from `ADL2_Overdrive6_CurrentStatus_Get` with `ADL2_Overdrive5_CurrentActivity_Get` as fallback, temperature (OD6 then OD5), fan (percent plus RPM, the RPM value taking precedence in the UI, with `ADL2_Overdrive5_FanSpeedInfo_Get` also supplying the card's `iMaxRPM` chart scale) and VRAM size (`ADL2_Adapter_MemoryInfo2_Get`); VRAM usage always comes from DXGI `IDXGIAdapter3::QueryVideoMemoryInfo`, which is also the only VRAM source when ADL exposes no memory info. Power comes from `ADL2_Overdrive6_CurrentPower_Get` and stays N/A on drivers that do not implement it - typical for legacy Catalyst and pre-GCN cards. ADL exposes no power-limit value in watts, so the AMD power limit is always N/A on Windows. One physical card is listed once even though ADL reports a separate record per display output (an 8-output R9 280 yields 8 records with the same PCI bus/device/function). When ADL cannot enumerate the adapter at all, a DXGI fallback (`IDXGIAdapter3::QueryVideoMemoryInfo`) still shows the model name and VRAM, everything else N/A. The startup log makes a missing card unambiguous: `DIAG OS display ...` lists what the OS sees (`EnumDisplayDevicesA`), `DIAG ADL[...]` every ADL record with vendor id, PCI address and the `iPresent`/`iExist` flags, and the `AMD: ...` lines state how many physical adapters were recognized and which source is in use.
 - **AMD GPU (Linux/WSL2)** - read from `amdgpu` sysfs/hwmon (`gpu_busy_percent`, `mem_info_vram_*`, `temp1_input`, `power1_average`, `power1_cap`, `fan1_input`, `pwm1`, `freq1_input`). Requires the card to be visible to Linux: WSL2 needs GPU partitioning/passthrough, plain WSL2 exposes only the NVIDIA vGPU bridge. Cards bound to the legacy `radeon` driver (TeraScale, GCN1) only get what `radeon_pm.c` registers in hwmon: temperature (`temp1_*`), fan PWM (`pwm1_*`) and GPU clock (`freq1_input`, already in Hz); fan RPM, VRAM, power and utilization are not exported by that driver at all and stay N/A. There the model name is resolved from the distro `pci.ids` database, because `product_name`/`pretty_name` are amdgpu-specific. SI cards (e.g. Tahiti / R9 280) can be switched to `amdgpu` with the kernel parameters `radeon.si_support=0 amdgpu.si_support=1` (SI firmware required), which unlocks load, VRAM and power without any code change. The startup log prints an `AMD diag:` block with the driver name, PCI IDs and every sensor file that is actually present.
 - **GPU fan speed** — RPM is shown wherever the driver publishes a tachometer value: NVIDIA via NVML `nvmlDeviceGetFanSpeedRPM` (NVML 12.4, i.e. driver branch R550 and newer; older drivers do not export the symbol, so the chart falls back to the percent of `nvmlDeviceGetFanSpeed`), AMD via ADL `iFanSpeedRPM` on Windows and hwmon `fan1_input` on Linux. A stopped fan (0 RPM) keeps the chart instead of turning into N/A. No NVIDIA API reports an RPM ceiling: NVAPI has no fan/cooler interface at all (only `NvAPI_GPU_GetTachReading` for the current value), and `nvmlDeviceGetMinMaxFanSpeed` bounds the PWM setting in percent, not the shaft speed. Only AMD publishes a real maximum (`ADLFanSpeedInfo.iMaxRPM`), and the chart scale uses it rounded up to 500 RPM; everything else is drawn on the shared 0..3000 RPM scale, which is an assumed scale, not a hardware rating. The same applies to CPU fans: the Super I/O `fanM_max` sysfs attribute and the NCT679x limit registers are stall/alarm thresholds, not rated fan speed, so the CPU fan is only ever shown in RPM. In the JSON log the `fan` field of the CPU object and of every GPU object is RPM (`-1` = no sensor); the GPU percentage is not stored there, so files written by older builds contain percent for GPUs.
+- **Local LLM servers (llama.cpp / Unsloth Studio)** - tokens/s are available only when the server was started with `--metrics`; without it `/metrics` is a 404 and the rates stay N/A. Even with it, the vendor's own throughput gauges (`llamacpp:predicted_tokens_seconds`, `prompt_tokens_seconds`) are per-completion averages that read 0 *during* a request: the numbers move when the completion closes. LoadGraph measures its poll window from the cumulative counters instead and holds the last measurement for 10 s, so a displayed rate can be up to 10 s old, and a burst shorter than the poll window is still reported rather than lost.
+- **Local LLM servers (Strata)** - `outputTps` / `promptTps` come from the host's `/api/monitor` and exist only for an engine that this host started and supervises. For an engine launched elsewhere the host reports `engine.running=false` / `metricsSource=none`, and the rate honestly stays N/A. The context window of such an engine is taken from Strata's own launch records (`--max-context` in its `procs/<pid>.json`); the context *fill* falls back to the newest served request (`tokensIn + tokensOut`, capped at the window size), so it can lag the engine's internal state by one request.
+- **Local LLM servers (Ollama, LM Studio)** - neither publishes a throughput API, so their `gen` / `prompt` fields are N/A by design; the GPU and VRAM columns are the activity signal for them. LM Studio names its slot total (`config.parallel`) but never says how many slots are busy, hence the `?/4` shape.
+- **Local LLM servers - GPU attribution** - utilization and VRAM are what the OS charges to the server's process tree. On Windows that is the WDDM per-process accounting Task Manager uses: the busiest engine of the busiest adapter, so a process is never above 100 % but the figure is a lower bound for work the driver books elsewhere (a model loaded and idle still holds its VRAM). On Linux NVML gives the charged VRAM only, so per-process utilization is N/A there.
+- **Local LLM servers - average** - the `avg` next to a rate is the mean of the readings in which the server generated, weighted by how long each value stayed on screen (a reading is held for 10 s). It is not tokens/second averaged over the whole session, and it deliberately does not decay while nothing runs; the exact per-token mean for llama.cpp servers is a separate quantity (`d tokens / d measured seconds` over the run) and is not what this field shows.
+- **Local LLM servers - endpoint shapes** - classification relies on endpoint shapes verified on live servers; none of these endpoints is a stable documented API. A vendor update that changes them makes a row degrade to N/A fields (or drop out until it is reclassified), never to a guess. An Unsloth Studio token cannot be discovered (it is hashed inside a locked SQLite) and must be set as `8888:sk-...`; its presence on a port is still recognized through the launcher's marker file.
+- **Local LLM servers - scope** - only `127.0.0.1` listeners are probed, so a server running on another machine is out of scope by design.
 - **Intel GPU** — not supported.
 - **macOS** — not a target platform.
 - **CPU temperature on Linux** — reads `/sys/class/thermal/thermal_zone0/temp`; many desktop boards expose no thermal zone, so N/A is common.
