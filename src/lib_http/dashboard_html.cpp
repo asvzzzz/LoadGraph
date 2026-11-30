@@ -66,6 +66,11 @@ static const char* kHtmlPageHead = R"(<!DOCTYPE html>
      out of the generated markup - that markup string is also the
      change-detection signature updateLlm() compares between ticks. */
   #llmSection .llm-pair { flex: 0 1 44px; min-height: 0; display: flex; gap: 4px; }
+  /* One label cell per canvas, laid out exactly like the strip row below it
+     (same flex split, same gap), so a label starts where its own chart starts
+     instead of drifting to the left edge of the pair. */
+  #llmSection .llm-pair-lb { flex: 0 0 18px; display: flex; gap: 4px; }
+  #llmSection .llm-pair-lb .val-row { flex: 1 1 0; min-width: 0; }
   /* min-width:0 lets the two strips shrink below a canvas' intrinsic 300 px on
      a narrow window, exactly like .chart-cell does in the stretched rows. */
   #llmSection .llm-pair canvas { min-width: 0; }
@@ -606,21 +611,21 @@ function updateLlm(d) {
   var html = '';
   for (var i = 0; i < arr.length; i++) html += llmRow(arr[i]);
   // Two strips in one row, ordered like the GUI stacks them: Tokens/s, then
-  // LLM GPU. The label row names both curves in the color of its chart, so a
-  // half-width strip is never ambiguous.
+  // LLM GPU. Each strip gets its own label cell above it (same split, same
+  // gap) and the label text is painted in the color of its curve.
   // Parity with the GUI chart: once some server has reported a rate, the strip
   // stays and tracks idle (0 t/s) afterwards instead of blinking out between
   // two generations. Before that first rate there is nothing honest to plot.
   var showTok = anyRate || llmTokChart !== null;
   var readouts = [];
   if (showTok)
-      readouts.push('<span class="lb-tok">Tokens/s</span> <span class="val-val">' +
-                    tokSum.toFixed(1) + ' t/s</span>');
+      readouts.push('<div class="val-row"><span class="lb-tok">Tokens/s</span>' +
+                    ' <span class="val-val">' + tokSum.toFixed(1) + ' t/s</span></div>');
   if (gpuSum >= 0)
-      readouts.push('<span class="lb-gpu">LLM GPU</span> <span class="val-val">' +
-                    gpuSum.toFixed(0) + '%</span>');
+      readouts.push('<div class="val-row"><span class="lb-gpu">LLM GPU</span>' +
+                    ' <span class="val-val">' + gpuSum.toFixed(0) + '%</span></div>');
   if (readouts.length > 0)
-      html += '<div class="val-row">' + readouts.join(' | ') + '</div>';
+      html += '<div class="llm-pair-lb">' + readouts.join('') + '</div>';
   if (showTok || gpuSum >= 0) {
       html += '<div class="llm-pair">';
       if (showTok)     html += '<canvas id="llmTokChart" class="chart"></canvas>';
