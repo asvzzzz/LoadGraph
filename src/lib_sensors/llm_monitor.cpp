@@ -655,7 +655,10 @@ int LlmMonitor::FindListenOwner(int port)
     if (!dir) return 0;
     int found = 0;
     struct dirent* ent = nullptr;
-    char path[300];
+    // Two directory names (up to 255 chars each) plus the "/proc//fd/"
+    // scaffolding have to fit: otherwise snprintf truncates the path silently
+    // and the entry is skipped. GCC flags exactly that at -Wformat-truncation.
+    char path[600];
     char link[80];
     while ((ent = readdir(dir)) != nullptr)
     {
