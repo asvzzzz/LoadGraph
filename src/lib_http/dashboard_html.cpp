@@ -691,7 +691,7 @@ function updateLlm(d) {
   var readouts = [];
   if (showTok)
       readouts.push('<div class="val-row"><span class="lb-tok">Tokens/s</span>' +
-                    ' <span class="val-val">' + tokSum.toFixed(1) + ' t/s' +
+                    ' <span class="val-val">' + tokSum.toFixed(1) +
                     (llmTokN >= 2 ? ' avg ' + (llmTokSum / llmTokN).toFixed(1) : '') +
                     '</span></div>');
   if (gpuSum >= 0)

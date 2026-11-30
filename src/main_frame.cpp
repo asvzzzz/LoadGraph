@@ -678,7 +678,10 @@ void MainFrame::BuildLlmSection(wxBoxSizer* container, wxWindow* parent)
 
 	// One chart for the summed generated tokens/s across all servers (usually
 	// there is only one). Auto Y scale so any model speed fills it sensibly.
-	m_llmTokGraph = new GraphPanel(parent, "Tokens/s", " t/s");
+	// No unit suffix: the title "Tokens/s" already carries it (the web label
+	// reads the same way), and one decimal matches the web's "61.3".
+	m_llmTokGraph = new GraphPanel(parent, "Tokens/s", "");
+	m_llmTokGraph->SetYMode(GraphYMode::TokPerSec);
 	m_llmTokGraph->SetColor(HexColor(m_cfg.llm_color));
 	m_llmTokGraph->SetBgColor(HexColor(m_cfg.chart_bg_color));
 	container->Add(m_llmTokGraph, 1, wxEXPAND | wxLEFT | wxRIGHT, 5);

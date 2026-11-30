@@ -191,8 +191,11 @@ void GraphPanel::OnPaint(wxPaintEvent& /*evt*/)
         if (lastValue >= 0.0)
         {
             // Unit suffix: "%" is glued to the number, other units use a space
-            // (dashboard renders "26.5%" but "100.6 GB").
-            const wxString sep   = (m_yLabel == "%") ? wxString() : wxString(" ");
+            // (dashboard renders "26.5%" but "100.6 GB"). A panel configured
+            // without a unit prints the bare number - the Tokens/s strip names
+            // the unit in its title, so repeating it would be noise.
+            const wxString sep   = (m_yLabel.IsEmpty() || m_yLabel == "%")
+                                       ? wxString() : wxString(" ");
             const wxString value = FormatValue(lastValue) + sep + m_yLabel;
             gdc.SetTextForeground(alarm ? wxColour(255, 0, 0) : wxColour(255, 255, 255));
             gdc.DrawText(value, 8 + titleExtent.GetWidth() + 6, 3);
@@ -335,6 +338,7 @@ wxString GraphPanel::FormatValue(double val) const
         case GraphYMode::Celsius:   return wxString::Format("%.0f", val);
         case GraphYMode::Watts:     return wxString::Format("%.1f", val);
         case GraphYMode::Percent:   return wxString::Format("%.1f", val);
+        case GraphYMode::TokPerSec: return wxString::Format("%.1f", val);
         default:                    return wxString::Format("%.0f", val); // Auto / RPM / fan %
     }
 }

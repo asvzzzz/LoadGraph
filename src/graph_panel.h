@@ -11,7 +11,9 @@ static const int kGraphHistorySize = 60;
 
 // Value formatting mode - controls how the header readout is formatted so it
 // matches the web dashboard (load "26.5%", temp "52 C", RAM "13.8 GB").
-enum class GraphYMode { Auto, Percent, Gigabytes, Celsius, Watts };
+// TokPerSec has no unit suffix: the Tokens/s panel names the unit in its
+// title, so the readout is a plain number with one decimal ("61.3").
+enum class GraphYMode { Auto, Percent, Gigabytes, Celsius, Watts, TokPerSec };
 
 // Monospace UI font for the chart readouts, the section titles and the LLM
 // statistics block. pixelHeight is the wanted glyph box height in DEVICE
