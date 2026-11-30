@@ -39,6 +39,12 @@ static const int    kConnectMs     = 300;   // TCP connect timeout (loopback)
 static const int    kIoMs          = 400;   // send/recv inactivity timeout
 static const long long kTtlLiveMs  = 3000;  // refresh interval for a found server
 static const long long kTtlDeadMs  = 30000; // retry interval for a silent port
+// Throughput-only refresh of an already identified server. A busy engine
+// changes its rate several times a second and the vendor's own monitor screen
+// reads it about every second, so the classification chain (3 s) is too slow
+// for the numbers: they would arrive as a staircase. One extra loopback GET per
+// second per server is what this costs.
+static const long long kRateTtlMs  = 1000;
 // Owner-pid re-check cadence: one tcp-table snapshot on Windows is cheap,
 // the /proc/<pid>/fd scan on Linux is not.
 #ifdef PLATFORM_WINDOWS
@@ -365,11 +371,33 @@ void LlmMonitor::Collect()
                 if (p == m_selfPort) continue;
                 if (m_ports.size() >= kMaxProbePorts) break;
                 if (std::find(m_ports.begin(), m_ports.end(), p) == m_ports.end())
+                {
                     m_ports.push_back(p);
+                    // Resolve the listener owner right away: RefreshAutoKeys
+                    // runs below in this same tick and maps the vendor key by
+                    // the owner's install path, so without this the FIRST probe
+                    // of a freshly discovered port goes out without a key, hits
+                    // 401, and the port only unlocks a key-map cadence later.
+                    PortState& ns = m_state[p];
+                    if (ns.pidMs == 0)
+                    {
+                        ns.pidMs   = nowMs;
+                        ns.pid     = FindListenOwner(p);
+                        ns.pidName = GpuProcMonitor::ProcessName(ns.pid);
+                    }
+                }
             }
         }
         RefreshAutoKeys(nowMs);
     }
+
+    // Set when the sweep hit a 401 on a port that has no key at all. The
+    // vendor key map can only be built from an owner pid, and that pid is
+    // resolved for the first time by this very sweep, so the map has to be
+    // rebuilt immediately and the port retried once - otherwise a server on a
+    // dynamic port (Strata picks one per run) stays invisible for about a
+    // minute: 30 s until the key map refreshes by cadence, then the next sweep.
+    bool needKeyMap = false;
 
     for (const int port : m_ports)
     {
@@ -383,7 +411,18 @@ void LlmMonitor::Collect()
         if (st.lastProbeMs == 0 || nowMs - st.lastProbeMs >= ttl)
         {
             st.lastProbeMs = nowMs;
+            const bool wasLive = st.hadServer;
             ProbePort(port, st);
+            // A server found in this sweep becomes visible at once: a full sweep
+            // costs about a second per silent listener, and a row discovered on
+            // the first port of the list must not wait for the rest of it. The
+            // row travels without GPU attribution until the sweep end, which the
+            // readers show as N/A.
+            if (!wasLive && st.hadServer) PublishNow();
+            if (st.sawAuthWall && !st.hadServer && m_apiKey.empty() &&
+                ApiKeyForPort(port).empty() &&
+                m_manualKeys.find(port) == m_manualKeys.end())
+                needKeyMap = true;
             if (!st.hadServer && !st.sawAuthWall)
             {
                 // Port went dead: drop the owner, a future server on the
@@ -395,6 +434,7 @@ void LlmMonitor::Collect()
                 st.cachedCtx = 0;
                 st.ctxMs = 0;
                 st.pidMs = 0;
+                st.rateMs = 0;
             }
         }
         // Owner refresh cadence: the Windows tcp table is one cheap call, so
@@ -447,6 +487,36 @@ void LlmMonitor::Collect()
         }
     }
 
+    // Unlock pass: the sweep just learned the owner pid of an auth-walled port,
+    // so the vendor key map is rebuilt here (forcing past its cadence) and that
+    // port is probed once more inside the same tick. Measured effect: the Strata
+    // row used to appear ~49 s after start (19 s for the first sweep plus the
+    // 30 s key-map cadence); now it lands in the first one.
+    if (m_auto && needKeyMap)
+    {
+        RefreshAutoKeys(nowMs, true);
+        for (const int port : m_ports)
+        {
+            PortState& st = m_state[port];
+            if (st.hadServer || !st.sawAuthWall) continue;
+            if (ApiKeyForPort(port).empty()) continue;   // still no key to try
+            st.lastProbeMs = nowMs;
+            ProbePort(port, st);
+        }
+    }
+
+    // Rate-only pass (see kRateTtlMs): a server that is already classified gets
+    // its throughput endpoint read on the metrics tick, independently of the
+    // 3 s classification chain above.
+    for (const int port : m_ports)
+    {
+        PortState& st = m_state[port];
+        if (!st.hadServer || !st.info.alive) continue;
+        if (st.rateMs != 0 && nowMs - st.rateMs < kRateTtlMs) continue;
+        st.rateMs = nowMs;
+        RefreshRates(port, st);
+    }
+
     std::vector<LlmServerMetrics> res;
     for (const auto& kv : m_state)
         if (kv.second.hadServer && kv.second.info.alive)
@@ -457,39 +527,51 @@ void LlmMonitor::Collect()
               [](const LlmServerMetrics& a, const LlmServerMetrics& b)
               { return a.port < b.port; });
 
-    // One row per server: Strata answers the same API on two listeners
-    // (a UI-proxy port and the raw API port), so the identical host can
-    // be detected twice. Two rows would double every summed chart and
-    // spam the TTY, so collapse rows sharing kind AND the same listener
-    // owner pid (model name as the fallback while pids are unresolved).
-    {
-        std::vector<LlmServerMetrics> uniq;
-        for (const LlmServerMetrics& row : res)
-        {
-            const int owner = m_state[row.port].pid;
-            bool dup = false;
-            for (const LlmServerMetrics& u : uniq)
-            {
-                if (u.kind != row.kind) continue;
-                const int uOwner = m_state[u.port].pid;
-                if (uOwner > 0 && uOwner == owner) { dup = true; break; }
-                if (uOwner == 0 && owner == 0 && !u.model.empty() &&
-                    u.model == row.model)
-                    { dup = true; break; }
-            }
-            if (!dup) uniq.push_back(row);
-        }
-        res.swap(uniq);
-    }
+    // One row per server (see CollapseDupes), then the process/GPU numbers
+    // (see AttachAttribution).
+    CollapseDupes(res);
+    AttachAttribution(res);
 
-    // Attach the owner process and its GPU attribution to each server row.
-    // Attribution covers the server's whole process tree: the port owner
-    // answers HTTP (often just node.exe or a supervisor), while the GPU
-    // work happens in an inference child. Per-process utilizations are
-    // merged per GPU adapter (sum over the tree) and the row is described
-    // by its busiest adapter - 0..100, like the per-GPU Load charts; the
-    // per-adapter map travels with the row for cross-server charts. The
-    // charged VRAM is summed over adapters (memory is per-chunk real).
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_metrics = std::move(res);
+}
+
+// Keeps one row per server: Strata answers the same API on two listeners (a
+// UI-proxy port and the raw API port), so the identical host can be classified
+// twice. Two rows would double every summed chart and spam the TTY, so rows
+// sharing kind AND the same listener owner pid collapse (the model name is the
+// fallback while pids are not resolved yet).
+void LlmMonitor::CollapseDupes(std::vector<LlmServerMetrics>& res)
+{
+    std::vector<LlmServerMetrics> uniq;
+    for (const LlmServerMetrics& row : res)
+    {
+        const int owner = m_state[row.port].pid;
+        bool dup = false;
+        for (const LlmServerMetrics& u : uniq)
+        {
+            if (u.kind != row.kind) continue;
+            const int uOwner = m_state[u.port].pid;
+            if (uOwner > 0 && uOwner == owner) { dup = true; break; }
+            if (uOwner == 0 && owner == 0 && !u.model.empty() &&
+                u.model == row.model)
+                { dup = true; break; }
+        }
+        if (!dup) uniq.push_back(row);
+    }
+    res.swap(uniq);
+}
+
+// Attaches the owner process and its GPU attribution to each server row.
+// Attribution covers the server's whole process tree: the port owner answers
+// HTTP (often just node.exe or a supervisor), while the GPU work happens in an
+// inference child. Per-process utilizations are merged per GPU adapter (sum
+// over the tree) and the row is described by its busiest adapter - 0..100,
+// like the per-GPU Load charts; the per-adapter map travels with the row for
+// cross-server charts. The charged VRAM is summed over adapters (memory is
+// per-chunk real).
+void LlmMonitor::AttachAttribution(std::vector<LlmServerMetrics>& res)
+{
     std::vector<int> pids;
     for (size_t i = 0; i < res.size(); ++i)
     {
@@ -579,9 +661,33 @@ void LlmMonitor::Collect()
             }
         }
     }
+}
 
+// Publishes a frame of rows to the readers (GUI, TTY, dashboard) mid-sweep.
+// A full sweep costs about a second per silent listener (the connect and I/O
+// timeouts), so on a crowded dev machine the whole sweep runs tens of seconds:
+// without this, a server found at the very beginning of the list would stay
+// invisible until the last port had been tried.
+void LlmMonitor::Publish(std::vector<LlmServerMetrics>&& rows)
+{
     std::lock_guard<std::mutex> lock(m_mutex);
-    m_metrics = std::move(res);
+    m_metrics = std::move(rows);
+}
+
+void LlmMonitor::PublishNow()
+{
+    std::vector<LlmServerMetrics> rows;
+    for (const auto& kv : m_state)
+        if (kv.second.hadServer && kv.second.info.alive)
+            rows.push_back(kv.second.info);
+    std::sort(rows.begin(), rows.end(),
+              [](const LlmServerMetrics& a, const LlmServerMetrics& b)
+              { return a.port < b.port; });
+    // The same collapsing rule as the end-of-sweep frame: two listeners of one
+    // host must not appear side by side even for a moment, because the summed
+    // charts and the TTY would count that server twice.
+    CollapseDupes(rows);
+    Publish(std::move(rows));
 }
 
 // ============================================================================
@@ -993,9 +1099,14 @@ std::vector<int> LlmMonitor::ListLoopbackListenPorts()
     return out;
 }
 
-void LlmMonitor::RefreshAutoKeys(long long nowMs)
+void LlmMonitor::RefreshAutoKeys(long long nowMs, bool force)
 {
-    if (m_autoKeysMs != 0 && nowMs - m_autoKeysMs < kAutoKeysMs) return;
+    // `force` skips the cadence: used right after a sweep found an auth-walled
+    // port with no key for it, because the port's owner pid (and with it the
+    // vendor key mapping) only becomes known after that first probe. Waiting
+    // for the 30 s cadence to settle makes a server on a dynamic port show up
+    // almost a minute after the program starts.
+    if (!force && m_autoKeysMs != 0 && nowMs - m_autoKeysMs < kAutoKeysMs) return;
     m_autoKeysMs = nowMs;
     m_autoKeys.clear();
 
@@ -1367,14 +1478,7 @@ void LlmMonitor::ProbePort(int port, PortState& st)
 
         // Tokens/s only when the server was started with --metrics; without
         // the flag /metrics is a 404 and the fields stay N/A.
-        if (HttpGet(port, "/metrics", body2) == 1)
-        {
-            double g = 0.0;
-            if (ParsePromGauge(body2, "llamacpp:predicted_tokens_seconds", g) && g >= 0.0)
-                m.genTokPerSec = g;
-            if (ParsePromGauge(body2, "llamacpp:prompt_tokens_seconds", g) && g >= 0.0)
-                m.promptTokPerSec = g;
-        }
+        ReadPromRates(port, m);
 
         st.hadServer = true;
     }
@@ -1509,96 +1613,12 @@ void LlmMonitor::ProbePort(int port, PortState& st)
             // The host's own live monitor (the endpoint its Monitor screen
             // polls). Its request guard refuses browser pages from foreign
             // origins; a plain loopback GET with no Origin/Sec-Fetch headers
-            // is treated like curl and answered. Real Strata builds (the
-            // open source Niko1221/Strata, app/host/server/monitor.mjs)
-            // expose: outputTps/promptTps gauges (live when the engine runs
-            // under the host's supervisor), context.maxTokens, engine.pid
-            // and a requests[] array whose newest entry carries the
-            // measured per-request tps/promptTps even for an externally
-            // started engine.
+            // is treated like curl and answered. Parsing lives in
+            // ApplyMonitorJson so the 1 s rate pass reuses it verbatim.
             std::string mon;
             if (Get("/api/monitor", mon, nullptr) == 1 &&
                 mon.find("\"outputTps\"") != std::string::npos)
-            {
-                double v = 0.0;
-                if (JsonFindDouble(mon, "outputTps", v) && v > 0.0)
-                    m.genTokPerSec = v;
-                if (JsonFindDouble(mon, "promptTps", v) && v > 0.0)
-                    m.promptTokPerSec = v;
-                long long iv = 0;
-                if (JsonFindInt(mon, "maxTokens", iv) && iv > 0)
-                    m.nCtx = static_cast<int>(iv);
-                if (JsonFindInt(mon, "pid", iv) && iv > 0)
-                    m.enginePid = static_cast<int>(iv);
-                // Gauge empty (engine started outside the host supervisor):
-                // fall back to the newest requests[] entry - its tps is the
-                // measured speed of the current or last exchange. Accept an
-                // unfinished entry as live, a finished one only while it is
-                // fresh, so an old request does not freeze the rate.
-                if (m.genTokPerSec <= 0.0)
-                {
-                    const size_t rq = mon.find("\"requests\":[");
-                    const size_t ob = (rq == std::string::npos)
-                                          ? std::string::npos
-                                          : mon.find('{', rq);
-                    if (ob != std::string::npos)
-                    {
-                        std::string state, atv;
-                        JsonFindString(mon, "state", state, ob);
-                        JsonFindString(mon, "at", atv, ob);
-                        const long long atMs = ParseIsoUtcMs(atv);
-                        const long long nowWall =
-                            std::chrono::duration_cast<std::chrono::milliseconds>(
-                                std::chrono::system_clock::now().time_since_epoch())
-                                .count();
-                        const bool fresh =
-                            (state != "done") ||
-                            (atMs > 0 && nowWall - atMs <= kReqFreshMs);
-                        double t = 0.0;
-                        if (fresh && JsonFindDouble(mon, "tps", t, ob) && t > 0.0)
-                        {
-                            m.genTokPerSec = t;
-                            double pt = 0.0;
-                            if (JsonFindDouble(mon, "promptTps", pt, ob) && pt > 0.0)
-                                m.promptTokPerSec = pt;
-                        }
-
-                        // Staleness guard for ctx: monitor.mjs starts
-                        // context.maxTokens at a built-in 32768 and only
-                        // updates it when the host itself loads a model;
-                        // with an externally started engine it is a stale
-                        // placeholder. A real window cannot be smaller than
-                        // what the server just accepted, so when the newest
-                        // request's tokensIn exceeds the reported maximum,
-                        // report the maximum as unknown (N/A) instead of
-                        // repeating a number the server's own history
-                        // contradicts.
-                        if (m.nCtx > 0)
-                        {
-                            long long tin = 0;
-                            if (JsonFindInt(mon, "tokensIn", tin, ob) &&
-                                tin > m.nCtx)
-                                m.nCtx = -1;
-                        }
-                    }
-                }
-
-                // The monitor only knows the real context for engines the
-                // host supervises itself. For an externally started engine
-                // Collect() caches the --max-context flag from Strata's own
-                // on-disk launch records; it outranks the endpoint here:
-                // a value the staleness guard just rejected (-1), and the
-                // untouched built-in default, are both replaced by it.
-                if (st.cachedCtx > 0 && st.cachedCtx != m.nCtx &&
-                    (m.nCtx < 0 || m.nCtx == kMonitorDefaultCtx))
-                    m.nCtx = st.cachedCtx;
-
-                // The endpoint answered, so "no current rate" is a measured
-                // idle (0), not an unknown (-1): the charts may flatline
-                // honestly instead of showing N/A.
-                if (m.genTokPerSec < 0.0)    m.genTokPerSec = 0.0;
-                if (m.promptTokPerSec < 0.0) m.promptTokPerSec = 0.0;
-            }
+                ApplyMonitorJson(mon, st, m);
         }
         else if (mstatus == 401)
         {
@@ -1635,6 +1655,155 @@ void LlmMonitor::ProbePort(int port, PortState& st)
 
     m.alive = st.hadServer;
     st.info = std::move(m);
+}
+
+// Reads one Strata monitor payload into an existing row. Split out of the probe
+// chain so the 1 s rate pass applies exactly the same precedence: the live
+// outputTps/promptTps gauges first; for an engine started outside the host
+// supervisor the newest requests[] entry (accepted while unfinished, and for
+// kReqFreshMs after it is done, so a stale request cannot freeze the rate);
+// and a measured idle (0) when the endpoint answered but shows no current
+// generation. Rates are expected to arrive as N/A (-1) in `m`, which is what
+// the callers set before the call.
+void LlmMonitor::ApplyMonitorJson(const std::string& mon, PortState& st,
+                                  LlmServerMetrics& m)
+{
+    // Real Strata builds (the open source Niko1221/Strata,
+    // app/host/server/monitor.mjs) expose outputTps/promptTps gauges,
+    // context.maxTokens, engine.pid and the requests[] array described above.
+    double v = 0.0;
+    if (JsonFindDouble(mon, "outputTps", v) && v > 0.0)
+        m.genTokPerSec = v;
+    if (JsonFindDouble(mon, "promptTps", v) && v > 0.0)
+        m.promptTokPerSec = v;
+    long long iv = 0;
+    if (JsonFindInt(mon, "maxTokens", iv) && iv > 0)
+        m.nCtx = static_cast<int>(iv);
+    if (JsonFindInt(mon, "pid", iv) && iv > 0)
+        m.enginePid = static_cast<int>(iv);
+
+    // Newest request entry (requests[] is published newest first). Used for the
+    // rate fallback below and for the context fill of an engine the host does
+    // not supervise.
+    const size_t rq = mon.find("\"requests\":[");
+    const size_t ob = (rq == std::string::npos)
+                          ? std::string::npos
+                          : mon.find('{', rq);
+    if (m.genTokPerSec <= 0.0)
+    {
+        if (ob != std::string::npos)
+        {
+            std::string state, atv;
+            JsonFindString(mon, "state", state, ob);
+            JsonFindString(mon, "at", atv, ob);
+            const long long atMs = ParseIsoUtcMs(atv);
+            const long long nowWall =
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::system_clock::now().time_since_epoch())
+                    .count();
+            const bool fresh =
+                (state != "done") ||
+                (atMs > 0 && nowWall - atMs <= kReqFreshMs);
+            double t = 0.0;
+            if (fresh && JsonFindDouble(mon, "tps", t, ob) && t > 0.0)
+            {
+                m.genTokPerSec = t;
+                double pt = 0.0;
+                if (JsonFindDouble(mon, "promptTps", pt, ob) && pt > 0.0)
+                    m.promptTokPerSec = pt;
+            }
+
+            // Staleness guard for ctx: monitor.mjs starts context.maxTokens at
+            // a built-in 32768 and only updates it when the host itself loaded
+            // a model; with an externally started engine it is a placeholder.
+            // A real window cannot be smaller than what the server just
+            // accepted, so when the newest request's tokensIn exceeds the
+            // reported maximum, report the maximum as unknown (N/A) instead of
+            // repeating a number the server's own history contradicts.
+            if (m.nCtx > 0)
+            {
+                long long tin = 0;
+                if (JsonFindInt(mon, "tokensIn", tin, ob) && tin > m.nCtx)
+                    m.nCtx = -1;
+            }
+        }
+    }
+
+    // The monitor only knows the real context for engines the host supervises
+    // itself. For an externally started engine Collect() caches the
+    // --max-context flag from Strata's own on-disk launch records; it outranks
+    // the endpoint here: a value the staleness guard just rejected (-1), and
+    // the untouched built-in default, are both replaced by it.
+    if (st.cachedCtx > 0 && st.cachedCtx != m.nCtx &&
+        (m.nCtx < 0 || m.nCtx == kMonitorDefaultCtx))
+        m.nCtx = st.cachedCtx;
+
+    // How full that window is - the "156k / 512k" figure of the host's own
+    // monitor screen. The host's gauge wins when it has one. With an engine it
+    // did not start, context.usedTokens stays 0 and the fill is taken from the
+    // request the host just served: tokensIn (the prompt it accepted into the
+    // window) plus tokensOut (what the model wrote into the same window). Both
+    // are null while a request runs, so during generation the last completed
+    // request is what the host itself still reports.
+    long long used = 0;
+    if (JsonFindInt(mon, "usedTokens", used) && used > 0)
+        m.ctxUsed = static_cast<int>(used);
+    else if (ob != std::string::npos)
+    {
+        long long tin = 0, tout = 0;
+        if (JsonFindInt(mon, "tokensIn", tin, ob) && tin > 0)
+        {
+            if (!JsonFindInt(mon, "tokensOut", tout, ob) || tout < 0) tout = 0;
+            m.ctxUsed = static_cast<int>(tin + tout);
+        }
+    }
+    // A window cannot be more full than its size: a server that publishes a
+    // bigger prompt than the limit it advertises is contradicted by its own
+    // numbers, so the fill is capped instead of showing over 100%.
+    if (m.ctxUsed > 0 && m.nCtx > 0 && m.ctxUsed > m.nCtx)
+        m.ctxUsed = m.nCtx;
+
+    // The endpoint answered, so "no current rate" is a measured idle (0), not
+    // an unknown (-1): the charts may flatline honestly instead of showing N/A.
+    if (m.genTokPerSec < 0.0)    m.genTokPerSec = 0.0;
+    if (m.promptTokPerSec < 0.0) m.promptTokPerSec = 0.0;
+}
+
+// llama.cpp family throughput (llama-server, Unsloth Studio): Prometheus
+// gauges, present only when the server was started with --metrics. A 404 left
+// the fields untouched, so a server without the flag keeps N/A.
+void LlmMonitor::ReadPromRates(int port, LlmServerMetrics& m)
+{
+    std::string body;
+    if (HttpGet(port, "/metrics", body) != 1) return;
+    double g = 0.0;
+    if (ParsePromGauge(body, "llamacpp:predicted_tokens_seconds", g) && g >= 0.0)
+        m.genTokPerSec = g;
+    if (ParsePromGauge(body, "llamacpp:prompt_tokens_seconds", g) && g >= 0.0)
+        m.promptTokPerSec = g;
+}
+
+// Fast path for the numbers that move while a model generates. Only the rate
+// endpoint of an already identified server is fetched, the classification
+// chain is not re-run. Servers that expose no throughput at all (Ollama, LM
+// Studio) are skipped - nothing is estimated in their place.
+void LlmMonitor::RefreshRates(int port, PortState& st)
+{
+    if (st.info.kind == "strata")
+    {
+        std::string mon;
+        // Auth-walled or gone: keep the last published row rather than
+        // rewriting the rate with an unknown.
+        if (HttpGet(port, "/api/monitor", mon) != 1) return;
+        if (mon.find("\"outputTps\"") == std::string::npos) return;
+        st.info.genTokPerSec    = -1.0;
+        st.info.promptTokPerSec = -1.0;
+        ApplyMonitorJson(mon, st, st.info);
+    }
+    else if (st.info.kind == "llama-server" || st.info.kind == "unsloth")
+    {
+        ReadPromRates(port, st.info);
+    }
 }
 
 // ============================================================================
