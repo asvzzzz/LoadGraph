@@ -298,7 +298,7 @@ void MainFrame::RealizeUI()
 	else                   cpuLabel = "(N/A)";
 #endif
 	// Consolas to match the dashboard font (Consolas, monospace).
-	const wxFont cpuFont(wxFontInfo(wxSize(0, 15)).FaceName("Consolas").Bold());
+	const wxFont cpuFont(MakeUiFont(15, true));
 
 	wxStaticText* cpuT = new wxStaticText(m_header, wxID_ANY, cpuLabel);
 	cpuT->SetFont(cpuFont);
@@ -492,8 +492,7 @@ void MainFrame::BuildGpuSection(wxBoxSizer* container, wxWindow* parent)
 		// Title label as a direct child of the container (proportion=0, no stretch).
 		wxStaticText* gpuTitleLabel = new wxStaticText(parent, wxID_ANY, gpuTitle);
 		// 13 px bold Consolas, like the dashboard .gpu-title rule.
-		gpuTitleLabel->SetFont(
-			wxFont(wxFontInfo(wxSize(0, 13)).FaceName("Consolas").Bold()));
+		gpuTitleLabel->SetFont(MakeUiFont(13, true));
 		gpuTitleLabel->SetBackgroundColour(HexColor(m_cfg.section_bg_color));
 		gpuTitleLabel->SetForegroundColour(HexColor(m_cfg.gpu_name_color));
 		m_customColoredLabels.push_back({ gpuTitleLabel, HexColor(m_cfg.gpu_name_color) });
@@ -651,8 +650,7 @@ void MainFrame::BuildLlmSection(wxBoxSizer* container, wxWindow* parent)
 {
 	// Section header, same look as a GPU title strip but in the LLM color.
 	wxStaticText* llmTitle = new wxStaticText(parent, wxID_ANY, "LLM");
-	llmTitle->SetFont(
-		wxFont(wxFontInfo(wxSize(0, 13)).FaceName("Consolas").Bold()));
+	llmTitle->SetFont(MakeUiFont(13, true));
 	llmTitle->SetBackgroundColour(HexColor(m_cfg.section_bg_color));
 	llmTitle->SetForegroundColour(HexColor(m_cfg.llm_color));
 	m_customColoredLabels.push_back({ llmTitle, HexColor(m_cfg.llm_color) });
@@ -662,8 +660,7 @@ void MainFrame::BuildLlmSection(wxBoxSizer* container, wxWindow* parent)
 	// Multi-line status text, one row per detected server. Rewritten only when
 	// its content changes (see OnTimer), so an idle state costs no repaints.
 	m_llmInfoText = new wxStaticText(parent, wxID_ANY, "");
-	m_llmInfoText->SetFont(
-		wxFont(wxFontInfo(wxSize(0, 12)).FaceName("Consolas")));
+	m_llmInfoText->SetFont(MakeUiFont(12));
 	m_llmInfoText->SetBackgroundColour(HexColor(m_cfg.section_bg_color));
 	m_llmInfoText->SetForegroundColour(HexColor(m_cfg.cpu_name_color));
 	container->Add(m_llmInfoText, 0, wxLEFT | wxRIGHT, 5);

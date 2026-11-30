@@ -12,6 +12,21 @@ wxBEGIN_EVENT_TABLE(GraphPanel, wxPanel)
     EVT_SIZE(GraphPanel::OnSize)
 wxEND_EVENT_TABLE()
 
+wxFont MakeUiFont(int pixelHeight, bool bold)
+{
+#ifdef __WXGTK__
+    // 1 px = 3/4 pt at the 96 dpi reference: 12/13/15 px become 9/10/11 pt.
+    const int pointSize = (pixelHeight * 3 + 1) / 4;
+    wxFontInfo info(pointSize);
+#else
+    // MSW: the pixel size is exact and the GTK Pango path is not involved.
+    wxFontInfo info(wxSize(0, pixelHeight));
+#endif
+    info.FaceName("Consolas");
+    if (bold) info.Bold();
+    return wxFont(info);
+}
+
 GraphPanel::GraphPanel(wxWindow* parent, const wxString& title, const wxString& yLabel)
     : wxPanel(parent, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxTAB_TRAVERSAL)
     , m_title(title)
@@ -156,8 +171,8 @@ void GraphPanel::OnPaint(wxPaintEvent& /*evt*/)
     const bool alarm = (m_alarmThreshold >= 0.0) && (lastValue > m_alarmThreshold);
 
     {
-        const wxFont labelFont(wxFontInfo(wxSize(0, 13)).FaceName("Consolas"));
-        const wxFont valFont(wxFontInfo(wxSize(0, 13)).FaceName("Consolas").Bold());
+        const wxFont labelFont(MakeUiFont(13));
+        const wxFont valFont(MakeUiFont(13, true));
 
         gdc.SetFont(labelFont);
         gdc.SetTextForeground(wxColour(170, 170, 170));  // #aaaaaa like the dashboard

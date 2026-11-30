@@ -13,6 +13,20 @@ static const int kGraphHistorySize = 60;
 // matches the web dashboard (load "26.5%", temp "52 C", RAM "13.8 GB").
 enum class GraphYMode { Auto, Percent, Gigabytes, Celsius, Watts };
 
+// Monospace UI font for the chart readouts, the section titles and the LLM
+// statistics block. pixelHeight is the wanted glyph box height in DEVICE
+// PIXELS: the layout (GUI and web) is measured in pixels, so the label sizes
+// must not drift through a point/pixel conversion.
+//
+// wxGTK is the exception and is handled inside the function: wxWidgets 3.0
+// feeds a pixel font size to Pango scaled by the DPI a second time (a 13 px
+// font turns into a 62..250 pt one), pango_font_description_set_size() then
+// fails its 'size >= 0' assertion, cairo cannot create the scaled font
+// ("error occurred in libfreetype") and GTK aborts drawing for the whole
+// widget subtree - which is what left the charts blank under WSLg. Expressing
+// the same height in points at the 96 dpi reference is safe on every port.
+wxFont MakeUiFont(int pixelHeight, bool bold = false);
+
 // Custom panel that draws a single time-series chart in the web-dashboard
 // style: rounded chart canvas, 4-level horizontal grid only, gradient fill
 // under a 2 px anti-aliased line. A red palette is used once the last value
