@@ -1271,6 +1271,20 @@ int LlmMonitor::HttpGet(int port, const char* path, std::string& body,
     return ok ? 1 : 0;
 }
 
+// Which branch of the probe chain a port already classified as `kind` should
+// start at: 0 = the whole chain (also for llama-server/unsloth, whose own
+// endpoint is the first probe), 1 = Ollama, 2 = LM Studio, 3 = Strata only.
+// Unknown paths are not free: LM Studio answers any of them with HTTP 200 plus
+// an "[ERROR] Unexpected endpoint or method" line in the user's own log, so
+// asking it for /props and /api/ps every cycle only produces noise.
+static int StickyStart(const std::string& kind)
+{
+    if (kind == "ollama")   return 1;
+    if (kind == "lmstudio") return 2;
+    if (kind == "strata")   return 3;
+    return 0;
+}
+
 void LlmMonitor::ProbePort(int port, PortState& st)
 {
     st.hadServer = false;
@@ -1280,21 +1294,42 @@ void LlmMonitor::ProbePort(int port, PortState& st)
     m.port = port;
     std::string body;
 
-    int rc = HttpGet(port, "/props", body);
-    if (rc < 0)
+    // Ports classified on an earlier cycle are probed at their own endpoint
+    // first (see StickyStart). If that endpoint no longer identifies a server
+    // the port is treated as down and the hint is dropped, so the next cycle
+    // runs the full chain again and reclassifies a replaced server.
+    const int from = StickyStart(st.kindHint);
+
+    // Chain-wide probe helper: reads `path` into `out` and remembers a failed
+    // TCP connect, because on a closed port every later GET fails identically.
+    bool closed = false;
+    auto Get = [&](const char* path, std::string& out, int* status) -> int {
+        if (closed) return -1;
+        const int r = HttpGet(port, path, out, status);
+        if (r < 0) closed = true;
+        return r;
+    };
+
+    int rc = 0;
+    if (from == 0)
     {
-        // The TCP connect itself failed: nothing listens on this port, so
-        // every further GET would fail identically. Ending the chain here
-        // keeps a full sweep of dead ports to one attempt per port.
-        m.alive = false;
-        st.info = std::move(m);
-        return;
+        rc = Get("/props", body, nullptr);
+        if (rc < 0)
+        {
+            // The TCP connect itself failed: nothing listens on this port, so
+            // every further GET would fail identically. Ending the chain here
+            // keeps a full sweep of dead ports to one attempt per port.
+            m.alive = false;
+            st.kindHint.clear();
+            st.info = std::move(m);
+            return;
+        }
     }
 
     // 1. llama.cpp server: GET /props is answered by default; the mutation
     //    flag --props only enables POST. Shape check on the JSON keys, not
     //    on the exact text - the llama.cpp server's documented API shape.
-    if (rc == 1 &&
+    if (from == 0 && rc == 1 &&
         (body.find("model_path") != std::string::npos ||
          body.find("default_generation_settings") != std::string::npos))
     {
@@ -1346,7 +1381,9 @@ void LlmMonitor::ProbePort(int port, PortState& st)
     else
     {
         // 2. Ollama: GET /api/ps lists loaded models (no throughput exposed).
-        rc = HttpGet(port, "/api/ps", body);
+        //    A port known to be another vendor is not asked (from > 1); rc = 0
+        //    then means "answered, nothing matched" and the chain continues.
+        rc = (from <= 1) ? Get("/api/ps", body, nullptr) : 0;
         if (rc == 1 && body.find("\"models\"") != std::string::npos)
         {
             m.kind = "ollama";
@@ -1364,7 +1401,9 @@ void LlmMonitor::ProbePort(int port, PortState& st)
             // 3. LM Studio: /api/v1/models (0.3.x) with loaded_instances,
             //    older builds answer /api/v0/models with "state":"loaded".
             int lmStatus = 0;
-            rc = HttpGet(port, "/api/v1/models", body, &lmStatus);
+            // from > 2 (a port known as Strata): skip the request, rc = -1 also
+            // keeps the v0 fallback below from running.
+            rc = (from <= 2) ? Get("/api/v1/models", body, &lmStatus) : -1;
             if (rc == 1 && body.find("\"models\"") != std::string::npos)
             {
                 m.kind = "lmstudio";
@@ -1414,7 +1453,7 @@ void LlmMonitor::ProbePort(int port, PortState& st)
             }
             else if (rc >= 0)
             {
-                rc = HttpGet(port, "/api/v0/models", body);
+                rc = Get("/api/v0/models", body, nullptr);
                 if (rc == 1 &&
                     (body.find("\"data\"") != std::string::npos ||
                      body.find("\"state\"") != std::string::npos))
@@ -1455,7 +1494,7 @@ void LlmMonitor::ProbePort(int port, PortState& st)
     {
         std::string body2;
         int mstatus = 0;
-        if (HttpGet(port, "/v1/models", body2, &mstatus) == 1 &&
+        if (Get("/v1/models", body2, &mstatus) == 1 &&
             body2.find("\"owned_by\":\"strata\"") != std::string::npos)
         {
             m.kind = "strata";
@@ -1478,7 +1517,7 @@ void LlmMonitor::ProbePort(int port, PortState& st)
             // measured per-request tps/promptTps even for an externally
             // started engine.
             std::string mon;
-            if (HttpGet(port, "/api/monitor", mon) == 1 &&
+            if (Get("/api/monitor", mon, nullptr) == 1 &&
                 mon.find("\"outputTps\"") != std::string::npos)
             {
                 double v = 0.0;
@@ -1589,6 +1628,10 @@ void LlmMonitor::ProbePort(int port, PortState& st)
             }
         }
     }
+
+    // Remember who answered so the next cycle starts at that endpoint, and
+    // forget it when nothing matched - that port needs the whole chain again.
+    st.kindHint = st.hadServer ? m.kind : std::string();
 
     m.alive = st.hadServer;
     st.info = std::move(m);

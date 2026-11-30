@@ -66,6 +66,8 @@ struct LlmServerMetrics
 //   GET /api/v1/models,
 //       /api/v0/models         -> LM Studio
 //   GET /v1/models + /api/monitor -> Strata host
+// A port already classified on an earlier cycle is probed at its own endpoint
+// only; the full chain runs again as soon as that endpoint stops answering.
 // Live servers are refreshed every 3 s, dead ports are retried every 30 s, so
 // an idle machine spends a handful of connect attempts per minute (<1 ms each
 // on loopback). One HTTP GET blocks at most ~0.4 s (socket timeouts).
@@ -125,6 +127,12 @@ private:
         // HTTP 401: an auth wall. It keeps owner-pid resolution running
         // for unidentified ports so the vendor key map can unlock them.
         bool                 sawAuthWall = false;
+        // Vendor identified on the previous cycle ("llama-server", "ollama",
+        // "lmstudio", "strata"), empty = not classified. ProbePort starts its
+        // chain at that vendor's endpoint while the classification holds, so a
+        // live server is not asked for foreign endpoints every 3 s (several
+        // vendors log every unknown path as an error in their own output).
+        std::string          kindHint;
     };
 
     // Plain HTTP/1.1 GET over TCP to 127.0.0.1:port (no TLS - all the probe
