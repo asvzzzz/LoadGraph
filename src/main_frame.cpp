@@ -1121,6 +1121,13 @@ void MainFrame::OnTimer(wxTimerEvent&)
 				info += wxString::Format(" | ctx %d", l.nCtx);
 			if (l.slotsTotal >= 0)
 				info += wxString::Format(" | slots %d/%d", l.slotsBusy, l.slotsTotal);
+			// Generated rate first, then the prompt rate: the same order and
+			// the same wording the web card uses, so a user reading both
+			// surfaces sees the same pair of numbers. "gen" is only printed
+			// when the server exposes a rate; a server without one is already
+			// described by the prompt branch below ("tps not exposed").
+			if (l.genTokPerSec >= 0.0)
+				info += wxString::Format(" | gen %.1f t/s", l.genTokPerSec);
 			if (l.promptTokPerSec > 0.0)
 				info += wxString::Format(" | prompt %.0f t/s", l.promptTokPerSec);
 			else if (l.promptTokPerSec >= 0.0)
