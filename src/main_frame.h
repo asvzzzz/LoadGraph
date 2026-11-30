@@ -149,6 +149,10 @@ private:
     // View menu state persistence. Keys map to graph panel pointers so the
     // toggle handler can show/hide a specific chart on demand.
     std::map<std::string, GraphPanel*> m_viewToggles;
+    // The same toggle mechanism for the non-chart items (the LLM statistics
+    // text block is a wxStaticText, not a GraphPanel): the key is stored in the
+    // identical view_menu map, only the window type differs.
+    std::map<std::string, wxWindow*>   m_viewTextToggles;
     std::map<int, std::string>         m_menuIdToKey;
 
     // The View menu itself plus the check items created for it (id -> item).

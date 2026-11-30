@@ -690,9 +690,10 @@ void MainFrame::BuildLlmSection(wxBoxSizer* container, wxWindow* parent)
 
 	m_llmGpuGraph->Hide();   // shown by OnTimer once a server reports GPU %
 
-	// Two View checkboxes ("llm", "llm_gpu") control the two charts; the
-	// header and the info line stay (they are plain text, like a section
-	// title).
+	// Three View checkboxes cover this section: "llm_text" toggles the
+	// per-server statistics block, "llm" and "llm_gpu" the two charts. The
+	// section header stays in every combination (it is a plain title).
+	m_viewTextToggles["llm_text"] = m_llmInfoText;
 	m_viewToggles["llm"]     = m_llmTokGraph;
 	m_viewToggles["llm_gpu"] = m_llmGpuGraph;
 
@@ -754,10 +755,12 @@ void MainFrame::BuildViewMenu(wxMenuBar* menuBar, const std::map<std::string, bo
 		addToggle("gpu_power", "GPU Power");
 	}
 
-	if (m_viewToggles.count("llm") || m_viewToggles.count("llm_gpu") ||
-	    m_viewToggles.count("Total Power"))
+	if (m_viewTextToggles.count("llm_text") || m_viewToggles.count("llm") ||
+	    m_viewToggles.count("llm_gpu") || m_viewToggles.count("Total Power"))
 	{
 		vm->AppendSeparator();
+		if (m_viewTextToggles.count("llm_text"))
+			addToggle("llm_text", "LLM Statistics");
 		if (m_viewToggles.count("llm"))
 			addToggle("llm", "LLM Tokens/s");
 		if (m_viewToggles.count("llm_gpu"))
@@ -787,6 +790,16 @@ void MainFrame::OnViewToggle(wxCommandEvent& evt)
 
 	// Show/hide the panels and resize the window by exactly one row.
 	ApplyHeightAdjustment(itK->second, evt.IsChecked());
+
+	// The statistics block is word-wrapped to the panel width and pinned to a
+	// measured pixel size: drop that cache when the block is toggled so the
+	// next timer tick re-measures and re-wraps it for the current width.
+	if (itK->second == "llm_text")
+	{
+		m_llmInfoRaw.Clear();
+		m_llmInfoShown.Clear();
+		m_llmInfoWidth = -1;
+	}
 
 	// Persist the checked state of every toggle. The items are read through the
 	// pointers saved when they were created: walking all menus by position and
@@ -863,21 +876,26 @@ void MainFrame::ApplyHeightAdjustment(const std::string& key, bool showingItem)
 	wxSizer* sizer = GetSizer();
 	if (!sizer) return;
 
-	// 1. Find the panels controlled by this menu key.
-	std::vector<GraphPanel*> panels;
+	// 1. Find the windows controlled by this menu key: a GPU category (several
+	//    panels at once), one chart, or a text item. They are collected as
+	//    wxWindow* because showing/hiding is all that happens here, and the LLM
+	//    statistics block is a wxStaticText, not a GraphPanel.
+	std::vector<wxWindow*> wins;
 	const auto itG = std::find_if(
 		m_gpuGroupToggles.begin(), m_gpuGroupToggles.end(),
 		[&key](const GpuGroupToggle& g) { return g.key == key; });
 	if (itG != m_gpuGroupToggles.end())
 	{
-		panels = itG->panels;
+		for (GraphPanel* p : itG->panels) wins.push_back(p);
 	}
 	else
 	{
 		const auto itV = m_viewToggles.find(key);
-		if (itV != m_viewToggles.end() && itV->second) panels.push_back(itV->second);
+		if (itV != m_viewToggles.end() && itV->second) wins.push_back(itV->second);
+		const auto itT = m_viewTextToggles.find(key);
+		if (itT != m_viewTextToggles.end() && itT->second) wins.push_back(itT->second);
 	}
-	if (panels.empty()) return;
+	if (wins.empty()) return;
 
 	// 2. Minimal content height before the change.
 	const wxPoint pos = GetPosition();
@@ -885,9 +903,9 @@ void MainFrame::ApplyHeightAdjustment(const std::string& key, bool showingItem)
 
 	// 3. Toggle visibility: a hidden window is ignored by CalcMin(), so the
 	//    content height changes by roughly the row minimum (kGraphHeightPx).
-	for (GraphPanel* p : panels)
+	for (wxWindow* w : wins)
 	{
-		if (p) p->Show(showingItem);
+		if (w) w->Show(showingItem);
 	}
 
 	const wxSize mn2 = sizer->CalcMin();
@@ -1145,7 +1163,7 @@ void MainFrame::OnTimer(wxTimerEvent&)
 			if (a.second > sumGpu) sumGpu = a.second;
 		const bool anyGpu = (sumGpu >= 0.0);
 		if (info.empty())
-			info = "no local servers detected (llm_ports in loadgraph.cfg)";
+			info = "no local servers detected";
 
 		// Long server lines are word-wrapped to the current panel width:
 		// a plain static label clips whatever exceeds its box, and the
@@ -1156,7 +1174,11 @@ void MainFrame::OnTimer(wxTimerEvent&)
 		                    ? m_llmInfoText->GetParent()->GetClientSize().GetWidth()
 		                    : 0;
 		const int availW  = parentW - 10;   // wxLEFT|wxRIGHT border=5 each side
-		if (info != m_llmInfoRaw || availW != m_llmInfoWidth)
+		// A hidden statistics block is neither measured nor rewritten: the
+		// word wrap needs a device context and a layout pass, which is wasted
+		// work while the user has it switched off in the View menu.
+		if (m_llmInfoText->IsShown() &&
+		    (info != m_llmInfoRaw || availW != m_llmInfoWidth))
 		{
 			wxClientDC dc(m_llmInfoText);
 			dc.SetFont(m_llmInfoText->GetFont());
