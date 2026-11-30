@@ -1135,7 +1135,15 @@ void MainFrame::OnTimer(wxTimerEvent&)
 			if (l.nCtx >= 0)
 				info += wxString::Format(" | ctx %d", l.nCtx);
 			if (l.slotsTotal >= 0)
-				info += wxString::Format(" | slots %d/%d", l.slotsBusy, l.slotsTotal);
+			{
+				// LM Studio names the slot count (its config.parallel) but not
+				// how many of them are busy, so the busy side prints as "?"
+				// instead of a made-up 0.
+				info += " | slots ";
+				if (l.slotsBusy >= 0) info += wxString::Format("%d", l.slotsBusy);
+				else                  info += "?";
+				info += wxString::Format("/%d", l.slotsTotal);
+			}
 			// Generated rate first, then the prompt rate: the same order and
 			// the same wording the web card uses, so a user reading both
 			// surfaces sees the same pair of numbers. "gen" is only printed

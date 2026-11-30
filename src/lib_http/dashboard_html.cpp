@@ -558,7 +558,10 @@ function llmRow(s) {
       parts.push('<span class="llm-metric">prompt idle</span>');
   if (s.ctx >= 0) parts.push('<span class="llm-metric">ctx ' + s.ctx + '</span>');
   if (s.slots_total >= 0)
-      parts.push('<span class="llm-metric">slots ' + (s.slots_busy || 0) + '/' + s.slots_total + '</span>');
+      // Some servers name the slot count without saying how many are busy
+      // (LM Studio): the busy side shows "?" instead of a made-up 0.
+      parts.push('<span class="llm-metric">slots ' +
+                 (s.slots_busy >= 0 ? s.slots_busy : '?') + '/' + s.slots_total + '</span>');
   if (s.gpu_percent >= 0)
       parts.push('<span class="llm-metric">gpu <b>' + s.gpu_percent.toFixed(0) + '%</b></span>');
   if (s.vram_bytes >= 0)

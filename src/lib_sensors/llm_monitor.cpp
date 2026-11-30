@@ -1390,6 +1390,12 @@ void LlmMonitor::ProbePort(int port, PortState& st)
                     long long v = 0;
                     if (JsonFindInt(body, "context_length", v, li) && v >= 0)
                         m.nCtx = static_cast<int>(v);
+                    // config.parallel is this instance's llama.cpp "-np": how
+                    // many predictions it serves at once, i.e. its slot count.
+                    // The REST surface never says how many of them are busy, so
+                    // only the total is known here (viewers print "?/N").
+                    if (JsonFindInt(body, "parallel", v, li) && v >= 0)
+                        m.slotsTotal = static_cast<int>(v);
                 }
                 st.hadServer = true;
             }

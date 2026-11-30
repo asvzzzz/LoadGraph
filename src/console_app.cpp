@@ -468,7 +468,12 @@ static std::string BuildFrame(const CpuMetrics& cpu, const RamMetrics& ram,
             }
             if (l.slotsTotal >= 0)
             {
-                snprintf(tmp, sizeof(tmp), "%d/%d", l.slotsBusy, l.slotsTotal);
+                // A server can name the slot count without reporting how many
+                // are busy (LM Studio): show "?" instead of a made-up 0.
+                if (l.slotsBusy >= 0)
+                    snprintf(tmp, sizeof(tmp), "%d/%d", l.slotsBusy, l.slotsTotal);
+                else
+                    snprintf(tmp, sizeof(tmp), "?/%d", l.slotsTotal);
                 out += "\n" + cGpuVram + "    Slots  " + cReset + std::string(tmp);
             }
             if (!l.model.empty())

@@ -15,7 +15,10 @@
 // llama.cpp-family servers expose Prometheus gauges through /metrics when the
 // server is started with --metrics; those give real tokens/s numbers.
 // Ollama and LM Studio expose loaded-model information only, so the rate
-// fields stay -1 (N/A) for them - nothing is estimated in their place.
+// fields stay -1 (N/A) for them - nothing is estimated in their place. LM
+// Studio does publish tokens/s, but only in the "stats" member of an inference
+// response (/api/v0|v1 chat/completions), so a passive monitor can never see
+// the rates of the requests the user sends through other clients.
 struct LlmServerMetrics
 {
     std::string kind;                 // "llama-server" | "ollama" | "lmstudio"
@@ -26,8 +29,8 @@ struct LlmServerMetrics
     double      genTokPerSec  = -1.0; // generated tokens/s, -1 = N/A
     double      promptTokPerSec = -1.0; // prompt processing tokens/s, -1 = N/A
     int         nCtx          = -1;   // context size of the loaded model
-    int         slotsBusy     = -1;   // busy llama.cpp slots, -1 = N/A
-    int         slotsTotal    = -1;   // total llama.cpp slots, -1 = N/A
+    int         slotsBusy     = -1;   // busy inference slots, -1 = not exposed
+    int         slotsTotal    = -1;   // configured slot count, -1 = not exposed
     // Engine process named by the server itself (Strata's /api/monitor
     // "engine.pid"): more precise than guessing from the port owner's tree.
     // 0 = the server does not name it (attribution then falls back to the
