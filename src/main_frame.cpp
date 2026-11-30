@@ -1185,13 +1185,18 @@ void MainFrame::OnTimer(wxTimerEvent&)
 			if (!info.empty()) info += "\n";
 			info += wxString::FromUTF8(l.kind.c_str())
 			      + wxString::Format(" @%d", l.port);
-			// A server that publishes loaded-model counts and says "none" is
-			// describing a stopped engine (Unsloth Studio keeps its UI port
-			// open after unloading the model: /props reports only its endpoint
-			// map, /metrics answers 503). Naming that state is worth more than
-			// an empty cell, and it also explains the missing rate, so the
-			// "tps not exposed" hint below is skipped for such a row.
-			const bool noModel = (l.kind == "unsloth" && l.modelCount == 0);
+			// A server that publishes a loaded-model count and says "none" is
+			// describing a stopped engine: Unsloth Studio keeps its UI port open
+			// after unloading (its /props then reports only the endpoint map,
+			// /metrics answers 503), LM Studio does the same when no model is
+			// loaded. Naming that state beats an empty cell.
+			const bool noModel = ((l.kind == "unsloth" || l.kind == "lmstudio") &&
+			                      l.modelCount == 0);
+			// An Unsloth server's throughput is served by its engine, so with no
+			// engine there is nothing to add about the rate - "model unloaded"
+			// already says why. LM Studio has no rate API loaded model or not, so
+			// its "tps not exposed" hint stays.
+			const bool rateExplained = (l.kind == "unsloth" && l.modelCount == 0);
 			if (!l.model.empty())
 				info += " | " + wxString::FromUTF8(l.model.c_str());
 			else if (noModel)
@@ -1265,7 +1270,7 @@ void MainFrame::OnTimer(wxTimerEvent&)
 				info += wxString::Format(" | prompt %.0f t/s", l.promptTokPerSec);
 			else if (l.promptTokPerSec >= 0.0)
 				info += " | prompt idle";
-			else if (l.kind != "llama-server" && !noModel)
+			else if (l.kind != "llama-server" && !rateExplained)
 				info += " | tps not exposed";
 			if (l.gpuPct >= 0.0)
 				info += wxString::Format(" | GPU %.0f%%", l.gpuPct);

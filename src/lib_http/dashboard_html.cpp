@@ -578,10 +578,10 @@ function llmRow(s) {
       // server has loaded, not which model it is.
       if (s.model_count > 1) mo += ' +' + (s.model_count - 1) + ' more';
       parts.push('<span class="llm-model">' + mo + '</span>');
-  } else if (s.kind === 'unsloth' && s.model_count === 0) {
-      // Studio answers on its UI port after it stops the engine, and its model
-      // list says nothing is loaded. Naming that is the honest row: the "gen
-      // N/A" cell next to it has no rate because there is no model.
+  } else if ((s.kind === 'unsloth' || s.kind === 'lmstudio') && s.model_count === 0) {
+      // The vendor answers on its UI port after it stops the engine, and its
+      // model list says nothing is loaded. Naming that is the honest row: the
+      // "gen N/A" cell next to it has no rate because there is no model.
       parts.push('<span class="llm-model">model unloaded</span>');
   }
   if (s.ctx >= 0) {

@@ -551,10 +551,11 @@ static std::string BuildFrame(const CpuMetrics& cpu, const RamMetrics& ram,
                 std::string m = (l.model.size() > 40) ? l.model.substr(0, 40) + "..." : l.model;
                 out += "\n" + cDim + "    Model  " + m + cReset;
             }
-            else if (l.kind == "unsloth" && l.modelCount == 0)
+            else if ((l.kind == "unsloth" || l.kind == "lmstudio") &&
+                     l.modelCount == 0)
             {
                 // The vendor is there, its engine is not: the model list says
-                // no model is loaded.
+                // nothing is loaded (both products publish loaded counts).
                 out += "\n" + cDim + "    Model  (none loaded)" + cReset;
             }
 
