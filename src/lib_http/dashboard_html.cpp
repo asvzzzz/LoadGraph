@@ -267,6 +267,8 @@ let fanChart      = null;
 let totalPowerChart = null;
 let llmGpuChart   = null;   // summed LLM-process GPU % (fixed-height strip)
 let llmTokChart   = null;   // summed generated tokens/s (fixed-height strip)
+let llmTokSum = 0;          // session average of those readings, like the GUI
+let llmTokN = 0;            // prints "gen <current> avg <mean>"
 let llmCardHtml   = null;   // last HTML updateLlm() wrote into the card
 let llmStripColors = false; // label palette custom properties applied once
 
@@ -645,6 +647,10 @@ function updateLlm(d) {
       }
       if (arr[i].gen_tok_s >= 0) { tokSum += arr[i].gen_tok_s; anyRate = true; }
   }
+  // Session average, accumulated exactly where the strip's sample is produced
+  // (once per updateLlm call): the number in the card and the curve in the
+  // strip are then samples of the same series.
+  if (anyRate) { llmTokSum += tokSum; ++llmTokN; }
   var gpuSum = gpuFlat;
   if (hasAd)
       for (var k in gpuAd) if (Object.prototype.hasOwnProperty.call(gpuAd, k))
@@ -662,7 +668,9 @@ function updateLlm(d) {
   var readouts = [];
   if (showTok)
       readouts.push('<div class="val-row"><span class="lb-tok">Tokens/s</span>' +
-                    ' <span class="val-val">' + tokSum.toFixed(1) + ' t/s</span></div>');
+                    ' <span class="val-val">' + tokSum.toFixed(1) + ' t/s' +
+                    (llmTokN >= 2 ? ' avg ' + (llmTokSum / llmTokN).toFixed(1) : '') +
+                    '</span></div>');
   if (gpuSum >= 0)
       readouts.push('<div class="val-row"><span class="lb-gpu">LLM GPU</span>' +
                     ' <span class="val-val">' + gpuSum.toFixed(0) + '%</span></div>');

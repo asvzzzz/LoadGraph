@@ -1224,6 +1224,12 @@ void MainFrame::OnTimer(wxTimerEvent&)
 					info += " | gen measuring";
 				else
 					info += wxString::Format(" | gen %.1f t/s", l.genTokPerSec);
+				// Session average of the readings (see the Tokens/s strip):
+				// printed next to the current rate, and only from the second
+				// reading on, so a fresh average of one sample is not passed
+				// off as a trend.
+				if (m_llmTokN >= 2)
+					info += wxString::Format("  avg %.1f", m_llmTokSum / m_llmTokN);
 			}
 			if (l.promptTokPerSec > 0.0)
 				info += wxString::Format(" | prompt %.0f t/s", l.promptTokPerSec);
@@ -1301,6 +1307,13 @@ void MainFrame::OnTimer(wxTimerEvent&)
 		{
 			if (anyRate)
 			{
+				// Session average, from the same reading this strip plots. A
+				// held value is counted as many times as it is plotted on
+				// purpose: both numbers then describe the same series of
+				// published readings, and the average is honestly "mean of the
+				// readings", not "mean speed over time".
+				m_llmTokSum += sumGen;
+				++m_llmTokN;
 				if (!m_llmTokGraph->IsShown())
 				{
 					// Respect the View menu: show only when the user has not

@@ -21,6 +21,7 @@
 #include <string>
 #include <sstream>
 #include <vector>
+#include <map>
 
 #ifdef PLATFORM_WINDOWS
 #include <signal.h>   // sig_atomic_t, SetConsoleCtrlHandler support
@@ -427,6 +428,15 @@ static std::string BuildFrame(const CpuMetrics& cpu, const RamMetrics& ram,
     // exact only when the server exposes them (llama.cpp --metrics); for
     // Ollama / LM Studio only the loaded model is shown, never an estimate.
     {
+        // Session averages of the generated rate. A pair of accumulators per
+        // server, keyed by kind+port, so a row can never show another server's
+        // average (a static inside this loop would be ONE object for the whole
+        // process, not one per row). The shared pair only decides whether the
+        // session has gathered enough readings to speak of an average at all.
+        struct LlmAvg { double sum = 0.0; long long n = 0; };
+        static std::map<std::string, LlmAvg> s_llmAvg;
+        static double s_llmSumAll = 0.0;
+        static long long s_llmNAll = 0;
         const std::vector<LlmData> llms = MetricsGetLlm();
         for (const auto& l : llms)
         {
@@ -444,6 +454,14 @@ static std::string BuildFrame(const CpuMetrics& cpu, const RamMetrics& ram,
                 double gPct = l.genTokPerSec / s_llmPeak * 100.0;
                 const std::string bar = BuildProgress("Gen", gPct, barCols);
                 out += "\n" + cLlm + bar + " " + cReset;
+                // One window per server: this row's own readings, plus the
+                // shared count for the "enough readings" decision. Printed from
+                // the second reading on, so one sample is not shown as a trend.
+                LlmAvg& a = s_llmAvg[hdr];
+                a.sum += l.genTokPerSec;
+                ++a.n;
+                s_llmSumAll += l.genTokPerSec;
+                ++s_llmNAll;
                 if (l.genTokPerSec == 0.0 && l.generating)
                     // A rate of 0 while a request is running means the server
                     // has not measured a completion yet, not that the model is
@@ -454,6 +472,12 @@ static std::string BuildFrame(const CpuMetrics& cpu, const RamMetrics& ram,
                 {
                     snprintf(tmp, sizeof(tmp), "%7.1f t/s", l.genTokPerSec);
                     out += cLlm + std::string(tmp) + cReset;
+                    if (s_llmNAll >= 2 && a.n >= 2)
+                    {
+                        char ab[32];
+                        snprintf(ab, sizeof(ab), "  avg %.1f", a.sum / a.n);
+                        out += cDim + ab + cReset;
+                    }
                 }
             }
             else

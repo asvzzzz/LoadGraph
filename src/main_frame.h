@@ -199,6 +199,12 @@ private:
     // caption is still a normal size.
     void SyncHeightToContent();
 
+    // Session average of the summed Tokens/s readings, kept next to the strip
+    // so the GUI can print "gen <current> avg <mean>" without re-walking the
+    // 60-point chart buffer (which drops old samples on purpose).
+    double      m_llmTokSum = 0.0;
+    long long   m_llmTokN   = 0;
+
     // Adds the CPU fan chart to the CPU Temp row when the fan sensor starts
     // reporting data: it can appear only after the UI was built, and the web
     // dashboard already shows its Fan cell as soon as fan_rpm > 0.
