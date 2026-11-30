@@ -57,9 +57,16 @@ static const char* kHtmlPageHead = R"(<!DOCTYPE html>
   .llm-model { color: #9aa0b4; white-space: nowrap; overflow: hidden;
                text-overflow: ellipsis; max-width: 100%; }
   .llm-sep { flex-basis: 100%; height: 0; }
-  /* LLM GPU pulse: fixed height strip inside the text card, so the card
-     keeps its "fixed height" role in the equal-chart-height solve. */
-  #llmSection canvas.llm-gpu { flex: 0 0 44px; min-height: 44px; }
+  /* LLM chart strips: tokens/s and GPU % share ONE fixed-height row, so the
+     card keeps its "fixed height" role in the equal-chart-height solve and the
+     stretchable charts only give up one label line. The two curves are told
+     apart by color, matching the label row above them; those colors arrive as
+     custom properties set on #llmSection itself, which keeps inline style
+     attributes out of the generated markup - that markup string is also the
+     change-detection signature updateLlm() compares between ticks. */
+  #llmSection .llm-pair { flex: 0 0 44px; min-height: 44px; display: flex; gap: 4px; }
+  #llmSection .lb-tok { color: var(--c-llm-strip, #03a9f4); }
+  #llmSection .lb-gpu { color: var(--c-gpu-strip, #e91e63); }
 
   /* Rows inside section also stretch by height. */
   .chart-row { display: flex; gap: 8px; flex: 1 1 0; min-height: 0; }
@@ -126,7 +133,8 @@ static const char* kHtmlPageBody1 = R"(<body>
 
 <div id="gpuSections"></div>
 
-<!-- Local LLM servers (tokens/s) - text card, hidden when empty -->
+<!-- Local LLM servers (tokens/s) - text card plus two chart strips, hidden
+     when empty -->
 <div class="section" id="llmSection"></div>
 
 <!-- Total Power - section hides as a whole when no reading is available -->
@@ -146,7 +154,11 @@ const MAX_P = 60;
 // Rolling chart. draw() is now exposed AND a ResizeObserver is attached per
 // canvas, so the drawing buffer tracks the CSS box on any layout change
 // (window resize, CPU-Power row appearing, GPU count changing, etc).
-function makeChart(id, color, yMax) {
+// autoScale: with true the top of the Y axis follows the buffer instead of a
+// fixed bound, exactly like GraphPanel's Auto mode on the GUI (buffer maximum
+// plus 10% head, floored at 1). The tokens/s scale is unknown ahead of time -
+// a 0.2 t/s CPU model and a 300 t/s small model must both fill the strip.
+function makeChart(id, color, yMax, autoScale) {
     const defYmax = yMax || 100;
     const data = [];
     var curYmax = defYmax;
@@ -167,7 +179,16 @@ function makeChart(id, color, yMax) {
         // A zero or non-finite scale would turn every coordinate into NaN or
         // Infinity, and one non-finite point invalidates the whole path, so
         // the chart would render as empty instead of scaled.
-        const ymax = (curYmax > 0 && isFinite(curYmax)) ? curYmax : 100;
+        var top = curYmax;
+        if (autoScale) {
+            var mx = 0;
+            for (let i = 0; i < data.length; i++) if (data[i] > mx) mx = data[i];
+            top = (mx > 1.0) ? mx * 1.1 : 1.0;
+            // Write the computed scale back: the getter then reports what the
+            // canvas really shows instead of the constructor's placeholder.
+            curYmax = top;
+        }
+        const ymax = (top > 0 && isFinite(top)) ? top : 100;
         ctx.clearRect(0, 0, W, H);
         // Grid lines.
         ctx.strokeStyle = 'rgba(255,255,255,0.07)'; ctx.lineWidth = 1;
@@ -207,7 +228,7 @@ function makeChart(id, color, yMax) {
 
     return {
         get ymax() { return curYmax; },
-        set ymax(v) { var x = Number(v); if (isFinite(x)) curYmax = Math.max(curYmax, x); },
+        set ymax(v) { if (autoScale) return; var x = Number(v); if (isFinite(x)) curYmax = Math.max(curYmax, x); },
         get color() { return color; },
         set color(v) { color = v; draw(); },
         push(v) {
@@ -232,6 +253,9 @@ let powerChart    = null;
 let fanChart      = null;
 let totalPowerChart = null;
 let llmGpuChart   = null;   // summed LLM-process GPU % (fixed-height strip)
+let llmTokChart   = null;   // summed generated tokens/s (fixed-height strip)
+let llmCardHtml   = null;   // last HTML updateLlm() wrote into the card
+let llmStripColors = false; // label palette custom properties applied once
 
 const gpuCharts  = {};
 // Unit of each GPU fan chart ('rpm' or 'pct'), remembered between ticks so a
@@ -507,9 +531,10 @@ static const char* kHtmlPageBody3 = R"(
 }
 
 // -- LLM section - local inference servers (tokens/s) ---------------------
-// Text card only: llama.cpp with --metrics gives real tok/s gauges; Ollama
-// and LM Studio report the loaded model but no rate, which shows as N/A
-// rather than an invented number.
+// Text card plus two fixed-height strips: generated tokens/s summed over the
+// servers that expose a rate, and their merged GPU load. llama.cpp with
+// --metrics gives real tok/s gauges; Ollama and LM Studio report the loaded
+// model but no rate, which shows as N/A rather than an invented number.
 function llmRow(s) {
   var parts = [];
   parts.push('<span class="llm-name">' + esc(s.kind) + ' @' + s.port + '</span>');
@@ -541,7 +566,11 @@ function updateLlm(d) {
   var sec = document.getElementById('llmSection');
   if (!sec) return;
   var arr = d.llm || [];
-  if (arr.length === 0) { sec.style.display = 'none'; sec.innerHTML = ''; return; }
+  if (arr.length === 0) {
+      sec.style.display = 'none';
+      if (llmCardHtml !== '') { llmCardHtml = ''; sec.innerHTML = ''; }
+      return;
+  }
   // Explicit 'flex': the stylesheet hides #llmSection via display:none, so
   // clearing the inline value ('') would keep the CSS rule in effect.
   sec.style.display = 'flex';
@@ -549,7 +578,11 @@ function updateLlm(d) {
   // LLM GPU strip: merge the servers' per-adapter maps and read the busiest
   // adapter, so the value stays on the 0..100 scale (a flat per-row sum of
   // gpu_percent would show 280% when two servers work on different GPUs).
+  // The same loop also sums generated tokens/s for the tokens strip: a server
+  // that exposes no rate (gen_tok_s < 0) contributes nothing rather than a
+  // false zero, mirroring MainFrame::OnTimer on the GUI side.
   var gpuAd = {}, gpuFlat = -1, hasAd = false;
+  var tokSum = 0, anyRate = false;
   for (var i = 0; i < arr.length; i++) {
       var ad = arr[i].gpu_ad;
       if (ad) {
@@ -559,6 +592,7 @@ function updateLlm(d) {
       } else if (arr[i].gpu_percent >= 0) {
           gpuFlat = (gpuFlat < 0 ? 0 : gpuFlat) + arr[i].gpu_percent;
       }
+      if (arr[i].gen_tok_s >= 0) { tokSum += arr[i].gen_tok_s; anyRate = true; }
   }
   var gpuSum = gpuFlat;
   if (hasAd)
@@ -567,15 +601,56 @@ function updateLlm(d) {
 
   var html = '';
   for (var i = 0; i < arr.length; i++) html += llmRow(arr[i]);
+  // Two strips in one row, ordered like the GUI stacks them: Tokens/s, then
+  // LLM GPU. The label row names both curves in the color of its chart, so a
+  // half-width strip is never ambiguous.
+  // Parity with the GUI chart: once some server has reported a rate, the strip
+  // stays and tracks idle (0 t/s) afterwards instead of blinking out between
+  // two generations. Before that first rate there is nothing honest to plot.
+  var showTok = anyRate || llmTokChart !== null;
+  var readouts = [];
+  if (showTok)
+      readouts.push('<span class="lb-tok">Tokens/s</span> <span class="val-val">' +
+                    tokSum.toFixed(1) + ' t/s</span>');
   if (gpuSum >= 0)
-      html += '<canvas id="llmGpuChart" class="chart llm-gpu"></canvas>';
+      readouts.push('<span class="lb-gpu">LLM GPU</span> <span class="val-val">' +
+                    gpuSum.toFixed(0) + '%</span>');
+  if (readouts.length > 0)
+      html += '<div class="val-row">' + readouts.join(' | ') + '</div>';
+  if (showTok || gpuSum >= 0) {
+      html += '<div class="llm-pair">';
+      if (showTok)     html += '<canvas id="llmTokChart" class="chart"></canvas>';
+      if (gpuSum >= 0) html += '<canvas id="llmGpuChart" class="chart"></canvas>';
+      html += '</div>';
+  }
+  // Palette of the two labels, once: written as custom properties on the
+  // section element, invisible to its innerHTML, so the rebuild check below
+  // stays exact.
+  if (!llmStripColors) {
+      llmStripColors = true;
+      sec.style.setProperty('--c-llm-strip', safeColor(C.llm));
+      sec.style.setProperty('--c-gpu-strip', safeColor(C.gpuLoad));
+  }
 
-  // Only touch the DOM when the text actually changed - rewriting every
-  // second would make selected text impossible to copy. A rewrite also
-  // replaces the canvas; makeChart re-attaches to the new element on the
-  // next push and redraws the full history, so nothing is lost.
-  if (sec.innerHTML !== html) sec.innerHTML = html;
+  // Only touch the DOM when the rendered content actually changed - rewriting
+  // every second would make selected text impossible to copy. The test runs
+  // against the string written last time, NOT against sec.innerHTML: draw()
+  // gives every canvas width/height attributes, so the serialized DOM never
+  // equals the generated markup and an innerHTML comparison rebuilt the card
+  // on every single tick. A rewrite also replaces the canvas; makeChart
+  // re-attaches to the new element on the next push and redraws the full
+  // history, so nothing is lost.
+  if (llmCardHtml !== html) { llmCardHtml = html; sec.innerHTML = html; }
 
+  if (anyRate) {
+      if (!llmTokChart) llmTokChart = makeChart('llmTokChart', C.llm, 100, true);
+      llmTokChart.push(tokSum);
+  } else if (llmTokChart) {
+      // Servers are listed but none reports a rate (no --metrics, or the
+      // vendor exposes none): the strip keeps tracking idle, as the GUI chart
+      // does, so the curve ends instead of freezing at its last value.
+      llmTokChart.push(0);
+  }
   if (gpuSum >= 0) {
       if (!llmGpuChart) llmGpuChart = makeChart('llmGpuChart', C.gpuLoad, 100);
       llmGpuChart.push(gpuSum);
@@ -687,7 +762,7 @@ function redrawAll() {
         if (gpuCharts[k] && typeof gpuCharts[k].draw === 'function') gpuCharts[k].draw();
     });
     [cpuChart, ramChart, tempChart, powerChart, fanChart, totalPowerChart,
-     llmGpuChart]
+     llmGpuChart, llmTokChart]
         .filter(function(c) { return c && typeof c.draw === 'function'; })
         .forEach(function(c) { c.draw(); });
 }
