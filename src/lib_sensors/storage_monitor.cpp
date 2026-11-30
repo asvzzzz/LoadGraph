@@ -180,19 +180,9 @@ protected:
 
         if (comInit) CoUninitialize();
 
-        // The periodic refresh itself stays silent; only a change of the disk
-        // inventory is worth a line, so a hot-plugged (or removed) drive is
-        // visible in loadgraph.log without flooding it every minute.
-        // The static is written from the polling thread only (Collect() is
-        // called exclusively by Start()'s loop), so it needs no lock.
-        std::string fingerprint;
-        for (const auto& d : result) { fingerprint += d.name; fingerprint += ';'; }
-        static std::string s_lastInventory;
-        if (fingerprint != s_lastInventory)
-        {
-            LOGI("Storage: %d physical devices", (int)result.size());
-            s_lastInventory = fingerprint;
-        }
+        // Deliberately silent on a successful poll: the inventory of physical
+        // disks only changes on hot-plug, and a line every minute (or even one
+        // per change) has no consumer in the log.
 
         std::lock_guard<std::mutex> lock(m_mutex);
         m_metrics = std::move(result);
