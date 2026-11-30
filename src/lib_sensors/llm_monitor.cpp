@@ -71,11 +71,10 @@ static const size_t    kMaxProbePorts = 32;
 // Small text helpers (Prometheus line scan, tolerant JSON lookup).
 // ============================================================================
 
-// Reads a Prometheus gauge: a line that starts exactly with `name` followed
-// by whitespace, then strtod on the value. The name is an exact token
-// ("llamacpp:predicted_tokens_seconds" must not match a longer suffixed key),
-// so the character after the name has to be a space or a tab.
-static bool ParsePromGauge(const std::string& text, const char* name, double& out)
+// Reads a Prometheus series "name <value>" (gauge or counter); the name must be
+// a complete token so a longer suffixed key cannot match ("prompt_tokens_total"
+// must not hit "prompt_tokens_cached_total").
+static bool ParsePromValue(const std::string& text, const char* name, double& out)
 {
     const size_t nlen = strlen(name);
     size_t pos = 0;
@@ -435,6 +434,10 @@ void LlmMonitor::Collect()
                 st.ctxMs = 0;
                 st.pidMs = 0;
                 st.rateMs = 0;
+                // The counter baseline belongs to this server instance: a
+                // different server on the same port restarts the counters, and
+                // a delta across that gap would be published as a rate.
+                st.prom = PromCounters{};
             }
         }
         // Owner refresh cadence: the Windows tcp table is one cheap call, so
@@ -1478,7 +1481,7 @@ void LlmMonitor::ProbePort(int port, PortState& st)
 
         // Tokens/s only when the server was started with --metrics; without
         // the flag /metrics is a 404 and the fields stay N/A.
-        ReadPromRates(port, m);
+        ReadPromRates(port, m, st);
 
         st.hadServer = true;
     }
@@ -1683,18 +1686,34 @@ void LlmMonitor::ApplyMonitorJson(const std::string& mon, PortState& st,
         m.enginePid = static_cast<int>(iv);
 
     // Newest request entry (requests[] is published newest first). Used for the
-    // rate fallback below and for the context fill of an engine the host does
-    // not supervise.
+    // rate fallback below, for the live "in flight" flag and for the context
+    // fill of an engine the host does not supervise.
     const size_t rq = mon.find("\"requests\":[");
     const size_t ob = (rq == std::string::npos)
                           ? std::string::npos
                           : mon.find('{', rq);
+    // Live activity: the host names its phase, and an entry that has not
+    // reached "done" is still running. Throughput for such an entry is only
+    // published when it closes, so this flag is what lets the viewers say
+    // "measuring" instead of showing a misleading "0.0 t/s".
+    std::string phase;
+    if (JsonFindString(mon, "phase", phase))
+        m.generating = (phase != "idle");
+    if (ob != std::string::npos)
+    {
+        std::string obState;
+        JsonFindString(mon, "state", obState, ob);
+        if (obState != "done") m.generating = true;
+    }
     if (m.genTokPerSec <= 0.0)
     {
         if (ob != std::string::npos)
         {
-            std::string state, atv;
-            JsonFindString(mon, "state", state, ob);
+            // Read twice on purpose: the entry state is needed for the live
+            // flag above and again for the freshness rule below.
+            std::string obState;
+            JsonFindString(mon, "state", obState, ob);
+            std::string atv;
             JsonFindString(mon, "at", atv, ob);
             const long long atMs = ParseIsoUtcMs(atv);
             const long long nowWall =
@@ -1702,7 +1721,7 @@ void LlmMonitor::ApplyMonitorJson(const std::string& mon, PortState& st,
                     std::chrono::system_clock::now().time_since_epoch())
                     .count();
             const bool fresh =
-                (state != "done") ||
+                (obState != "done") ||
                 (atMs > 0 && nowWall - atMs <= kReqFreshMs);
             double t = 0.0;
             if (fresh && JsonFindDouble(mon, "tps", t, ob) && t > 0.0)
@@ -1772,15 +1791,94 @@ void LlmMonitor::ApplyMonitorJson(const std::string& mon, PortState& st,
 // llama.cpp family throughput (llama-server, Unsloth Studio): Prometheus
 // gauges, present only when the server was started with --metrics. A 404 left
 // the fields untouched, so a server without the flag keeps N/A.
-void LlmMonitor::ReadPromRates(int port, LlmServerMetrics& m)
+//
+// The gauges alone are not enough for a live number: llama.cpp sets
+// "predicted_tokens_seconds"/"prompt_tokens_seconds" (its own label says
+// "Average ... throughput") only when a completion finishes, so during a
+// request they still read 0 - which is what made the dashboard and the GUI
+// show "gen 0.0 t/s" while the engine was busy. The counters below are
+// cumulative and do move: tokens and seconds attributed to generation and to
+// prompt processing. The throughput of this poll window is their ratio - the
+// server's own measured time per measured token, not an extrapolation:
+//
+//   tokens/s = d(tokens_predicted_total) / d(tokens_predicted_seconds_total)
+//
+// Guards: the first poll only stores a baseline (no window to measure); a
+// window without new tokens keeps the gauge value (idle 0, or the last
+// finished request's average once llama.cpp publishes it); a window where the
+// engine measured no time or the counters went backwards (server restart) is
+// not reported.
+void LlmMonitor::ReadPromRates(int port, LlmServerMetrics& m, PortState& st)
 {
     std::string body;
     if (HttpGet(port, "/metrics", body) != 1) return;
+
     double g = 0.0;
-    if (ParsePromGauge(body, "llamacpp:predicted_tokens_seconds", g) && g >= 0.0)
+    if (ParsePromValue(body, "llamacpp:predicted_tokens_seconds", g) && g >= 0.0)
         m.genTokPerSec = g;
-    if (ParsePromGauge(body, "llamacpp:prompt_tokens_seconds", g) && g >= 0.0)
+    if (ParsePromValue(body, "llamacpp:prompt_tokens_seconds", g) && g >= 0.0)
         m.promptTokPerSec = g;
+    // Live activity, from the same body (no extra request): the number of
+    // requests the server is processing at this instant.
+    double busy = 0.0;
+    if (ParsePromValue(body, "llamacpp:requests_processing", busy))
+        m.generating = busy > 0.0;
+
+    PromCounters c;
+    ParsePromValue(body, "llamacpp:tokens_predicted_total", c.predTok);
+    ParsePromValue(body, "llamacpp:tokens_predicted_seconds_total", c.predSec);
+    ParsePromValue(body, "llamacpp:prompt_tokens_total", c.promptTok);
+    ParsePromValue(body, "llamacpp:prompt_seconds_total", c.promptSec);
+    const bool haveGen = c.predTok >= 0.0 && c.predSec >= 0.0;
+    const bool havePrm = c.promptTok >= 0.0 && c.promptSec >= 0.0;
+
+    // llama.cpp advances these counters only when a completion closes, which
+    // two rules here take into account:
+    //  - a window without new tokens keeps the old baseline, so an update that
+    //    lands between two polls cannot fall into the gap and be lost; the next
+    //    measured window simply spans two poll intervals, and because the
+    //    denominator is the engine's own measured time (not wall clock), the
+    //    ratio stays correct;
+    //  - the last measurement is published for kReqFreshMs afterwards, otherwise
+    //    a one-second window would show the speed once and drop to 0 again.
+    if (haveGen && st.prom.predTok >= 0.0)
+    {
+        const double dTok = c.predTok - st.prom.predTok;
+        const double dSec = c.predSec - st.prom.predSec;
+        if (dTok > 0.0 && dSec > 0.0)
+        {
+            m.genTokPerSec = dTok / dSec;
+            st.promRate    = m.genTokPerSec;
+            st.promRateMs  = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 std::chrono::steady_clock::now().time_since_epoch()).count();
+        }
+    }
+    if (havePrm && st.prom.promptTok >= 0.0)
+    {
+        const double dTok = c.promptTok - st.prom.promptTok;
+        const double dSec = c.promptSec - st.prom.promptSec;
+        if (dTok > 0.0 && dSec > 0.0)
+            m.promptTokPerSec = dTok / dSec;
+    }
+
+    // llama.cpp moves its counters only when a completion closes, so the
+    // measured window can be shorter than the gap between two of its updates:
+    // without this, the number would be published for a single poll and the
+    // next one (one second later) would already show 0 again. The last
+    // measurement is therefore kept for kReqFreshMs - the same horizon the
+    // Strata path uses for a finished request entry.
+    if (m.genTokPerSec <= 0.0 && st.promRate > 0.0 &&
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count() - st.promRateMs <= kReqFreshMs)
+        m.genTokPerSec = st.promRate;
+
+    // Baselines for the next window: the current values become the reference
+    // point. A series that disappeared, or a restarted server with smaller
+    // numbers, resets them - a delta across that gap must never be published.
+    st.prom.predTok    = haveGen ? c.predTok : -1.0;
+    st.prom.predSec    = haveGen ? c.predSec : -1.0;
+    st.prom.promptTok  = havePrm ? c.promptTok : -1.0;
+    st.prom.promptSec  = havePrm ? c.promptSec : -1.0;
 }
 
 // Fast path for the numbers that move while a model generates. Only the rate
@@ -1802,7 +1900,7 @@ void LlmMonitor::RefreshRates(int port, PortState& st)
     }
     else if (st.info.kind == "llama-server" || st.info.kind == "unsloth")
     {
-        ReadPromRates(port, st.info);
+        ReadPromRates(port, st.info, st);
     }
 }
 

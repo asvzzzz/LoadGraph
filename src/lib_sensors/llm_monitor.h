@@ -27,6 +27,11 @@ struct LlmServerMetrics
     std::string model;                // first loaded model name, empty = unknown
     int         modelCount    = 0;    // loaded models reported by the server
     double      genTokPerSec  = -1.0; // generated tokens/s, -1 = N/A
+    // A request is being served right now. Live signal, separate from the rate:
+    // llama.cpp publishes its throughput only when a completion finishes, so
+    // while a request runs the rate is legitimately 0 - the viewers then say
+    // "measuring" instead of showing "0.0 t/s" as if the model were idle.
+    bool        generating    = false;
     double      promptTokPerSec = -1.0; // prompt processing tokens/s, -1 = N/A
     int         nCtx          = -1;   // context size of the loaded model
     // Tokens currently occupying that window (the same "156k / 512k" number the
@@ -63,6 +68,20 @@ struct LlmServerMetrics
     double      gpuPct        = -1.0; // busiest-adapter utilization, -1 = N/A
     int64_t     vramBytes     = -1;   // VRAM charged to pid, -1 = N/A
 };
+
+struct PromCounters
+{
+    // -1 = the server did not publish that series.
+    double predTok = -1.0;      // llamacpp:tokens_predicted_total
+    double predSec = -1.0;      // llamacpp:tokens_predicted_seconds_total
+    double promptTok = -1.0;    // llamacpp:prompt_tokens_total
+    double promptSec = -1.0;    // llamacpp:prompt_seconds_total
+};
+
+// Last Prometheus counter snapshot of one llama.cpp family server (the counters
+// are cumulative, the window rate is their ratio). Lives in the per-port state,
+// which only the collector thread touches. Declared before the per-port state
+// struct below, which holds one.
 
 // Polls the configured localhost ports and classifies the responder by the
 // endpoint shapes documented by each vendor (verified empirically on live
@@ -139,6 +158,15 @@ private:
         // live server is not asked for foreign endpoints every 3 s (several
         // vendors log every unknown path as an error in their own output).
         std::string          kindHint;
+        // Last Prometheus counter snapshot of a llama.cpp family server, used
+        // to turn cumulative counters into the throughput of this window (see
+        // ReadPromRates). -1 = no baseline yet.
+        PromCounters         prom;
+        // Last measured Prometheus throughput and when it was measured: the
+        // server updates its counters only as a completion closes, so the value
+        // is held for kReqFreshMs instead of flashing for a single window.
+        double               promRate   = -1.0;
+        long long            promRateMs = 0;
         // Last rate-only refresh of this port (see kRateTtlMs), steady_clock
         // ms; 0 = not refreshed yet (the next metrics tick does it).
         long long            rateMs = 0;
@@ -166,7 +194,8 @@ private:
                           LlmServerMetrics& m);
 
     // llama.cpp family Prometheus gauges (needs the server's --metrics flag).
-    void ReadPromRates(int port, LlmServerMetrics& m);
+    // `st` carries the previous counter snapshot, see the definition below.
+    void ReadPromRates(int port, LlmServerMetrics& m, PortState& st);
 
     // Refreshes only the throughput of an already classified server (Strata's
     // monitor endpoint, llama.cpp family /metrics). Runs once per metrics tick

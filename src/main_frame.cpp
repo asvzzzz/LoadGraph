@@ -1214,9 +1214,17 @@ void MainFrame::OnTimer(wxTimerEvent&)
 			// the same wording the web card uses, so a user reading both
 			// surfaces sees the same pair of numbers. "gen" is only printed
 			// when the server exposes a rate; a server without one is already
-			// described by the prompt branch below ("tps not exposed").
+			// described by the prompt branch below ("tps not exposed"). A rate
+			// of 0 while a request is running is reported as "measuring":
+			// llama.cpp and Strata publish throughput when a completion
+			// closes, so 0 at that moment means "not yet measured".
 			if (l.genTokPerSec >= 0.0)
-				info += wxString::Format(" | gen %.1f t/s", l.genTokPerSec);
+			{
+				if (l.genTokPerSec == 0.0 && l.generating)
+					info += " | gen measuring";
+				else
+					info += wxString::Format(" | gen %.1f t/s", l.genTokPerSec);
+			}
 			if (l.promptTokPerSec > 0.0)
 				info += wxString::Format(" | prompt %.0f t/s", l.promptTokPerSec);
 			else if (l.promptTokPerSec >= 0.0)

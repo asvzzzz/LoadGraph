@@ -195,6 +195,7 @@ std::vector<LlmData> MetricsGetLlm()
         d.nCtx           = m.nCtx;
         d.ctxUsed        = m.ctxUsed;
         d.slotsBusy      = m.slotsBusy;
+        d.generating     = m.generating;
         d.slotsTotal     = m.slotsTotal;
         d.pid            = m.pid;
         d.procName       = m.procName;

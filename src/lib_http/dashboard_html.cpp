@@ -588,12 +588,18 @@ function llmRow(s) {
       // (LM Studio): the busy side shows "?" instead of a made-up 0.
       parts.push(cell('slots', (s.slots_busy >= 0 ? s.slots_busy : '?') +
                                 '/' + s.slots_total, null));
-  if (s.gen_tok_s >= 0)
-      parts.push(cell('gen', s.gen_tok_s.toFixed(1), 't/s'));
-  else
+  if (s.gen_tok_s >= 0) {
+      // A busy server that has not measured a completion yet legitimately
+      // reports 0 throughput - say what is happening instead of "0.0 t/s".
+      if (s.gen_tok_s === 0 && s.generating)
+          parts.push(cell('gen measuring', null, null));
+      else
+          parts.push(cell('gen', s.gen_tok_s.toFixed(1), 't/s'));
+  } else {
       parts.push(cell('gen N/A' +
                       (s.kind === 'llama-server' ? ' (needs --metrics)' : ''),
                       null, null));
+  }
   if (s.prompt_tok_s > 0)
       parts.push(cell('prompt', s.prompt_tok_s.toFixed(0), 't/s'));
   else if (s.prompt_tok_s === 0)

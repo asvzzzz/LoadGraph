@@ -444,8 +444,17 @@ static std::string BuildFrame(const CpuMetrics& cpu, const RamMetrics& ram,
                 double gPct = l.genTokPerSec / s_llmPeak * 100.0;
                 const std::string bar = BuildProgress("Gen", gPct, barCols);
                 out += "\n" + cLlm + bar + " " + cReset;
-                snprintf(tmp, sizeof(tmp), "%7.1f t/s", l.genTokPerSec);
-                out += cLlm + std::string(tmp) + cReset;
+                if (l.genTokPerSec == 0.0 && l.generating)
+                    // A rate of 0 while a request is running means the server
+                    // has not measured a completion yet, not that the model is
+                    // idle (llama.cpp and Strata publish throughput when the
+                    // completion closes).
+                    out += cDim + " measuring" + cReset;
+                else
+                {
+                    snprintf(tmp, sizeof(tmp), "%7.1f t/s", l.genTokPerSec);
+                    out += cLlm + std::string(tmp) + cReset;
+                }
             }
             else
             {

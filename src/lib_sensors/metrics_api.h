@@ -33,6 +33,7 @@ struct LlmData {
     int         nCtx            = -1;
     int         ctxUsed         = -1;   // tokens filling that window
     int         slotsBusy       = -1;
+    bool        generating      = false;  // a request is being served now
     int         slotsTotal      = -1;
     // Process attribution of the server (who owns the port and how hard it
     // hits the GPU): pid, image path, per-adapter GPU % (key: PDH adapter
