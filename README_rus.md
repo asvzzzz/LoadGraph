@@ -445,7 +445,9 @@ src/lib_sensors/
                             #   и автоключи, атрибуция GPU/VRAM на процессное дерево сервера
   metrics_api.{h,cpp}       # мост, который читают все потребители вывода: снимки структур
                             #   (LlmData и остальные) под мьютексом коллектора
-  storage_monitor.{h,cpp}   # накопители: название, ёмкость и оценка мощности каждого устройства
+  storage_monitor.{h,cpp}   # накопители: название, интерфейс и объём плюс оценка
+                            #   потребляемой мощности - идёт только в сумму Total Power;
+                            #   также публикуется массивом "storage" в /api/metrics
   msr_sensor.{h,cpp}        # считыватель температуры MSR: декодирование Tjmax, запрос EnsureDriver
   power_table.{h,cpp}       # статическая таблица TDP для CPU Intel/AMD и GPU NVIDIA (match по подстроке)
   amd_monitor.{h,cpp}       # AMD GPU — ADL2 (динамическая atiadlxx.dll) + DXGI VRAM на Windows,

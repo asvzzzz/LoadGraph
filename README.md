@@ -447,8 +447,9 @@ src/lib_sensors/
                             #   auto-port discovery, per-server GPU/VRAM attribution
   metrics_api.{h,cpp}       # the bridge every viewer reads: snapshot structs (LlmData and
                             #   friends) copied out under the collector's mutex
-  storage_monitor.{h,cpp}   # storage devices: name, capacity and the estimated power of
-                            #   each, reported to the dashboard alongside the GPUs
+  storage_monitor.{h,cpp}   # storage devices: name, interface and capacity, plus an
+                            #   estimated power draw used only for the Total Power sum;
+                            #   also emitted as the "storage" array of /api/metrics
   msr_sensor.{h,cpp}        # MSR temperature reader: Tjmax decode, EnsureDriver prompt
   power_table.{h,cpp}       # static TDP table for Intel/AMD CPUs and NVIDIA GPUs (substring)
   amd_monitor.{h,cpp}       # AMD GPU - ADL2 (dynamic atiadlxx.dll) + DXGI VRAM on Windows,
