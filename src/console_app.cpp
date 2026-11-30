@@ -459,11 +459,18 @@ static std::string BuildFrame(const CpuMetrics& cpu, const RamMetrics& ram,
                 // grows an " x<N>" suffix when the loaded model count changes,
                 // which would silently restart that row's average.
                 LlmAvg& a = s_llmAvg[l.kind + "@" + std::to_string(l.port)];
-                a.sum += l.genTokPerSec;
-                ++a.n;
-                // "gen <current>, avg <mean> t/s" - same shape as the GUI line
-                // and the web card; the average is printed from the second
-                // reading on so one sample is not shown as a trend.
+                // Only the readings in which this server generated are averaged:
+                // a mean over idle zeros is a duty cycle, and it decayed by
+                // 1/seconds while nothing ran (measured: 46.9 -> 28.0 over 29 s
+                // of idle with no new completion at all).
+                if (l.genTokPerSec > 0.0)
+                {
+                    a.sum += l.genTokPerSec;
+                    ++a.n;
+                }
+                // "gen <current>, avg <mean while generating> t/s" - same shape
+                // as the GUI line and the web card; printed from the second
+                // active reading on so one sample is not shown as a trend.
                 const bool measuring = (l.genTokPerSec == 0.0 && l.generating);
                 const bool hasAvg    = (a.n >= 2);
                 if (measuring)

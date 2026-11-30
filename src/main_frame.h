@@ -199,9 +199,10 @@ private:
     // caption is still a normal size.
     void SyncHeightToContent();
 
-    // Session average of the summed Tokens/s readings, shown by the strip
-    // header ("Tokens/s 35.3 t/s avg 35.2") without re-walking the 60-point
-    // chart buffer (which drops old samples on purpose).
+    // Average of the Tokens/s samples in which at least one server generated
+    // (idle samples are excluded), shown by the strip header
+    // ("Tokens/s 46.9 avg 46.9"). Kept here instead of re-walking the 60-point
+    // chart buffer, which drops old samples on purpose.
     double      m_llmTokSum = 0.0;
     long long   m_llmTokN   = 0;
 

@@ -1237,12 +1237,19 @@ void MainFrame::OnTimer(wxTimerEvent&)
 				// the HTTP API and the web card use).
 				const std::string key = l.kind + "@" + std::to_string(l.port);
 				LlmAvg& a = m_llmAvg[key];
-				a.sum += l.genTokPerSec;
-				++a.n;
-				// "gen <current>, avg <mean of this server's readings> t/s" -
-				// the average is over the readings themselves, the same series
-				// the Tokens/s strip plots, and it is printed only from the
-				// second reading on so a single sample is not a trend.
+				// Only the readings in which this server actually generated are
+				// averaged. Averaging the idle zeros as well answers a different
+				// question ("how much of the run was spent generating") and made
+				// the number decay by 1/seconds while nothing ran, which read as
+				// a falling speed.
+				if (l.genTokPerSec > 0.0)
+				{
+					a.sum += l.genTokPerSec;
+					++a.n;
+				}
+				// "gen <current>, avg <mean of this server's active readings>
+				// t/s" - printed from the second active reading on, so a single
+				// sample is not passed off as a trend.
 				const bool measuring = (l.genTokPerSec == 0.0 && l.generating);
 				const bool hasAvg    = (a.n >= 2);
 				wxString seg = " | gen";
@@ -1330,13 +1337,16 @@ void MainFrame::OnTimer(wxTimerEvent&)
 		{
 			if (anyRate)
 			{
-				// Session average, from the same reading this strip plots. A
-				// held value is counted as many times as it is plotted on
-				// purpose: both numbers then describe the same series of
-				// published readings, and the average is honestly "mean of the
-				// readings", not "mean speed over time".
-				m_llmTokSum += sumGen;
-				++m_llmTokN;
+				// The label's average counts only the samples in which some
+				// server generated - the same rule as the per-server averages in
+				// the rows. The plotted curve keeps the idle samples (idle has
+				// to stay visible in the strip), while the average describes the
+				// speed of a generating server, not the duty cycle of the run.
+				if (sumGen > 0.0)
+				{
+					m_llmTokSum += sumGen;
+					++m_llmTokN;
+				}
 				if (!m_llmTokGraph->IsShown())
 				{
 					// Respect the View menu: show only when the user has not
