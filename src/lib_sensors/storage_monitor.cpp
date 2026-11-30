@@ -62,9 +62,13 @@ public:
             while (true)
             {
                 Collect();
-                // Wait up to 5s for Stop() to signal the condition variable.
+                // The inventory of physical disks changes on hot-plug only, so
+                // re-reading it every minute is enough. Keeping the interval
+                // long also keeps the storage stack quiet: a spun-down disk
+                // must never be poked just to redraw the Total Power figure.
+                // Wait up to 60 s for Stop() to signal the condition variable.
                 std::unique_lock<std::mutex> lock(m_mutex);
-                m_cv.wait_for(lock, std::chrono::milliseconds(5000), [this] {
+                m_cv.wait_for(lock, std::chrono::milliseconds(60000), [this] {
                     return m_stop;
                 });
                 if (m_stop) break;
@@ -117,15 +121,25 @@ protected:
                     NULL, RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE,
                     NULL, EOAC_NONE);
 
+                // Property-only read of the disk inventory. Win32_DiskDrive is
+                // answered by the CIMW32 provider from the PnP / registry
+                // configuration data: no volume or \\.\PHYSICALDRIVE handle is
+                // opened and no IOCTL is sent, so this query cannot wake a
+                // disk that the power plan has already spun down. Size is not
+                // requested at all - the only value the app needs from a disk
+                // is its class, to estimate the draw for Total Power.
                 BSTR query = SysAllocString(
-                    L"SELECT Name, InterfaceType, Size FROM Win32_DiskDrive");
+                    L"SELECT Name, InterfaceType FROM Win32_DiskDrive");
                 if (query)
                 {
                     IEnumWbemClassObject* pEnumerator = nullptr;
-                    if (SUCCEEDED(pSvc->ExecQuery(
+                    const HRESULT hrQuery = pSvc->ExecQuery(
                             BSTR(L"WQL"), query,
                             WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
-                            NULL, &pEnumerator)))
+                            NULL, &pEnumerator);
+                    if (FAILED(hrQuery))
+                        LOGE("Storage: inventory query failed hr=0x%08X", (unsigned)hrQuery);
+                    if (SUCCEEDED(hrQuery))
                     {
                         IWbemClassObject* pObj = nullptr;
                         ULONG uCount = 0;
@@ -152,17 +166,6 @@ protected:
                                 d.iface = _bstr_t(vt.bstrVal);
                             VariantClear(&vt);
 
-                            if (SUCCEEDED(pObj->Get(L"Size", 0, &vt, NULL, NULL))
-                                && vt.bstrVal != NULL)
-                            {
-                                double sizeDb = _wtof(vt.bstrVal);
-                                // A bogus or negative WMI string must not turn
-                                // into a huge uint64 through the cast.
-                                if (sizeDb > 0.0)
-                                    d.totalBytes = static_cast<uint64_t>(sizeDb);
-                            }
-                            VariantClear(&vt);
-
                             d.powerWatts = EstimatePowerWatts(d.name, d.iface);
                             result.push_back(d);
                             pObj->Release();
@@ -176,6 +179,20 @@ protected:
         }
 
         if (comInit) CoUninitialize();
+
+        // The periodic refresh itself stays silent; only a change of the disk
+        // inventory is worth a line, so a hot-plugged (or removed) drive is
+        // visible in loadgraph.log without flooding it every minute.
+        // The static is written from the polling thread only (Collect() is
+        // called exclusively by Start()'s loop), so it needs no lock.
+        std::string fingerprint;
+        for (const auto& d : result) { fingerprint += d.name; fingerprint += ';'; }
+        static std::string s_lastInventory;
+        if (fingerprint != s_lastInventory)
+        {
+            LOGI("Storage: %d physical devices", (int)result.size());
+            s_lastInventory = fingerprint;
+        }
 
         std::lock_guard<std::mutex> lock(m_mutex);
         m_metrics = std::move(result);

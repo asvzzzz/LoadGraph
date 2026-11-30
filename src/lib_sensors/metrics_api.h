@@ -15,7 +15,11 @@
 struct StorageData {
     std::string name;
     std::string iface;        // Interface type: "SATA", "NVMe", "USB"
-    uint64_t    totalBytes   = 0;
+    // Not a measurement: the estimated draw of this device class. It feeds the
+    // Total Power sum of the GUI and is published in /api/metrics; the web
+    // dashboard does not read the storage array. Capacity is deliberately not
+    // collected - see storage_monitor.cpp for why the inventory query stays a
+    // property-only read of the PnP/registry data.
     double      powerWatts   = -1.0;
 };
 

@@ -178,7 +178,9 @@ static std::string BuildJson()
         out += buf;
     }
 
-    // Storage array - separate from gpus.
+    // Storage devices - separate from gpus. Only the inventory plus the
+    // estimated class draw: capacity is not collected because nothing in this
+    // app consumes it, and the inventory query stays a property-only WMI read.
     out += "],\"storage\":[";
     auto storage = MetricsGetStorage();
     for (size_t i = 0; i < storage.size(); ++i)
@@ -190,8 +192,8 @@ static std::string BuildJson()
         out += "\",\"interface\":\"";
         out += JsonEscape(sd.iface.c_str());
         snprintf(buf, sizeof(buf),
-            "\",\"total_bytes\":%llu,\"power_watts\":%.1f}",
-            (unsigned long long)sd.totalBytes, SafeDouble(sd.powerWatts));
+            "\",\"power_watts\":%.1f}",
+            SafeDouble(sd.powerWatts));
         out += buf;
     }
 

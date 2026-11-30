@@ -9,7 +9,10 @@
 #include <thread>
 #include <atomic>
 
-// Collects storage device metrics (name, size, estimated power).
+// Enumerates the physical disks (name and interface type only) and estimates
+// the draw of each device class for the Total Power figure. It never opens a
+// disk handle and never queries device state: see the Windows implementation's
+// Collect() for why that matters to a machine whose disks spin down when idle.
 class StorageMonitor
 {
 public:
@@ -23,7 +26,7 @@ public:
         return m_metrics;
     }
 
-    // Start background polling at 5000ms intervals.
+    // Start background polling of the disk inventory (60000 ms intervals).
     virtual void Start() = 0;
 
     // Stop polling thread gracefully - wakes it immediately via cv.
