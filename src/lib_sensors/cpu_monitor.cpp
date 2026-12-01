@@ -862,6 +862,21 @@ static constexpr uint16_t kNctFanCountRegs[] = { 0x4C0, 0x4C2, 0x4C4, 0x4C6,
 static constexpr unsigned int kNctMaxFanCount = 0x1FFFu;
 static constexpr unsigned int kNctMinFanCount = 0x0015u;
 static constexpr unsigned int kNctMaxFanRpm   = 15000u;
+// Lower RPM bound. The counter reaches its 0x1FFF sentinel when the gate times
+// out without tach pulses; counts just below the sentinel decode as 165..200
+// RPM and are the same "no pulses" state one tick early, so anything under this
+// bound is treated as an unusable sample instead of a very slow fan (measured
+// on this machine: 2424 channel-2 transitions ended below 300 RPM while the
+// channel otherwise sits near 900 RPM).
+static constexpr unsigned int kNctMinFanRpm   = 200u;
+// How many consecutive unusable tachometer samples may be covered by holding
+// the last accepted speed. The counter of a channel whose tach pulses went
+// silent saturates at 0x1FFF, and a torn or hijacked byte pair decodes as a
+// count implying an impossible speed; both used to be reported as 0 RPM, which
+// is how the fan row dropped to zero while the impeller was still turning.
+// One tick is 1 s, and a fan bearing has seconds of inertia, so a real stop is
+// still shown - only three seconds later.
+static constexpr unsigned int kFanMaxStale = 3u;
 
 // Reads one config register of the LPC interface. Returns the byte value, or
 // -1 when either the index write or the data read was rejected by the driver.
@@ -1160,9 +1175,13 @@ static int NctReadByte(uint16_t base, uint16_t reg)
 // Decodes the fan tachometers of the monitor window the way LibreHardwareMonitor
 // and the Linux nct6775 driver do. Each channel is a little endian 16 bit word
 // (LSB at the channel register, MSB one byte above); its 13 bit counter is
-// (MSB << 5) | (LSB & 0x1F). A counter at or above the maximum means the
-// tachometer sees a stopped fan, a counter below the minimum is too slow to be
-// converted; otherwise RPM is 1350000 / count. Channel 1 (0x4C0) is the CPU fan
+// (MSB << 5) | (LSB & 0x1F) and RPM is 1350000 / count. A sample is only
+// usable when that count lies inside the bounds above: the reference driver
+// calls both its 0xff1f sentinel and a zero counter "no data", and a count in
+// between that leaves the RPM outside [kNctMinFanRpm, kNctMaxFanRpm] is the
+// same tachometer timeout one tick early. Unusable samples never become a
+// reported speed - the last accepted value is held for kFanMaxStale samples and
+// only then the channel reads as stopped. Channel 1 (0x4C0) is the CPU fan
 // header on the reference design of this chip family, and it is the first entry
 // of the register table, so the first channel that reports a fan is used.
 // Returns the RPM, or -1 when no channel reports a tachometer. verbose logs
@@ -1234,20 +1253,77 @@ static int ReadSuperIoFanRpm(uint16_t base, bool verbose, int forcedChannel)
         }
 
         // 13 bit counter, exactly as the nct6775 driver's fan_from_reg13:
-        // (MSB << 5) | (LSB & 0x1F); a counter of 0x1FFF means no tachometer.
+        // (MSB << 5) | (LSB & 0x1F).
         const unsigned int count =
             (static_cast<unsigned int>(hi) << 5) |
             (static_cast<unsigned int>(lo) & 0x1Fu);
 
-        unsigned int val = 0;
+        // Decode the way the reference driver does (nct6775-core.c
+        // fan_from_reg13): 13 bit counter, RPM = 1350000 / count. That driver
+        // maps its 0xff1f sentinel and a zero counter to "no data"; the same
+        // classification here also rejects a count implying an impossible
+        // speed. "usable" separates "this sample carries no measurement" from
+        // "the fan reports 0 RPM", which the old code conflated: every rejected
+        // sample turned into a dip to zero on screen.
+        unsigned int val    = 0;
+        bool         usable = false;
         if (count >= kNctMinFanCount && count < kNctMaxFanCount)
-            val = 1350000u / count;
-        if (val > kNctMaxFanRpm)
-            val = 0;                         // stuck register, not a real fan
+        {
+            const unsigned int rpm = 1350000u / count;
+            if (rpm >= kNctMinFanRpm && rpm <= kNctMaxFanRpm)
+            {
+                val    = rpm;
+                usable = true;
+            }
+        }
 
         if (verbose)
-            LOGI("Super I/O fan%u: count=0x%04X rpm=%u",
-                 static_cast<unsigned int>(i) + 1u, count, val);
+            LOGI("Super I/O fan%u: count=0x%04X rpm=%u%s",
+                 static_cast<unsigned int>(i) + 1u, count, val,
+                 usable ? "" : " (no usable tachometer data)");
+
+        // Median of the last three usable samples. The tachometer of this chip
+        // is noisy in both directions on this board: the same channel keeps
+        // alternating between a period X and 2X (every other tach pulse missed -
+        // the counts behind 2096 and 4166 RPM are 644 and 324), and it also
+        // produces counts implying over 10000 RPM. Over a 240 s run the
+        // published values of channel 1 had a relative standard deviation of
+        // 0.53, which no impeller with mass can follow. The median removes the
+        // single-sample outliers and still tracks a real PWM ramp, one tick
+        // late at worst.
+        static unsigned int s_hist[kFanChannels][3]    = { { 0 } };
+        static unsigned int s_histFilled[kFanChannels] = { 0 };
+        if (verbose)
+        {
+            for (size_t k = 0; k < kFanChannels; ++k)
+            {
+                s_hist[k][0] = s_hist[k][1] = s_hist[k][2] = 0;
+                s_histFilled[k] = 0;
+            }
+        }
+        if (usable)
+        {
+            if (s_histFilled[i] < 3u)
+            {
+                s_hist[i][s_histFilled[i]++] = val;
+            }
+            else
+            {
+                s_hist[i][0] = s_hist[i][1];
+                s_hist[i][1] = s_hist[i][2];
+                s_hist[i][2] = val;
+            }
+            if (s_histFilled[i] == 3u)
+            {
+                // The middle of the three values, no allocation and no sort.
+                const unsigned int a = s_hist[i][0];
+                const unsigned int b = s_hist[i][1];
+                const unsigned int c = s_hist[i][2];
+                const unsigned int vhi = (a > b) ? (a > c ? a : c) : (b > c ? b : c);
+                const unsigned int vlo = (a < b) ? (a < c ? a : c) : (b < c ? b : c);
+                val = a + b + c - vhi - vlo;
+            }
+        }
 
         // Plausibility filter. The index/data port window is shared: another
         // hardware monitor using the same port driver can address it between
@@ -1256,28 +1332,59 @@ static int ReadSuperIoFanRpm(uint16_t base, bool verbose, int forcedChannel)
         // second). Fans have inertia, so a change of more than 2500 RPM
         // between two 1 s samples is not physical: keep the last accepted
         // value and require a genuinely new level twice in a row before
-        // following it. Starting/stopping (the 0 side) is always accepted.
+        // following it. An unusable sample is held the same way, for
+        // kFanMaxStale samples at most - after that the tachometer really is
+        // silent and the row shows N/A, which is also what a stopped fan ends
+        // up as (three seconds later than before).
         static unsigned int s_lastGood[kFanChannels]      = { 0 };
         static bool         s_lastGoodValid[kFanChannels] = { false };
         static unsigned int s_pending[kFanChannels]       = { 0 };
         static bool         s_pendingValid[kFanChannels]  = { false };
+        static unsigned int s_stale[kFanChannels]         = { 0 };
         if (verbose)
         {
             for (size_t k = 0; k < kFanChannels; ++k)
             {
                 s_lastGoodValid[k] = false;
                 s_pendingValid[k]  = false;
+                s_stale[k]         = 0;
             }
             s_lastGood[i]      = val;
-            s_lastGoodValid[i] = true;
+            s_lastGoodValid[i] = usable;
         }
-        else if (s_lastGoodValid[i] && val != 0u && s_lastGood[i] != 0u &&
+        else if (!usable)
+        {
+            if (s_lastGoodValid[i] && s_lastGood[i] != 0u &&
+                s_stale[i] < kFanMaxStale)
+            {
+                // Tach pulses missing for one sample: the impeller cannot stop
+                // that fast, so the last accepted speed stays on screen.
+                ++s_stale[i];
+                val = s_lastGood[i];
+            }
+            else
+            {
+                // Silent for kFanMaxStale samples in a row: report the stop and
+                // drop the held value, so a restart is not filtered as a jump.
+                // The median window goes with it - a fan that was restarted
+                // must show its new speed at once, not the median of the old,
+                // long gone readings.
+                s_stale[i]         = 0;
+                s_pendingValid[i]  = false;
+                s_histFilled[i]    = 0;
+                s_lastGood[i]      = 0u;
+                s_lastGoodValid[i] = false;
+                val                = 0u;
+            }
+        }
+        else if (s_lastGoodValid[i] && s_lastGood[i] != 0u &&
                  (val >= s_lastGood[i] + 2500u || s_lastGood[i] >= val + 2500u))
         {
             if (s_pendingValid[i] && s_pending[i] == val)
             {
                 // The implausible level persisted for two samples: real.
                 s_pendingValid[i] = false;
+                s_stale[i]        = 0;
                 s_lastGood[i]     = val;
             }
             else
@@ -1290,6 +1397,7 @@ static int ReadSuperIoFanRpm(uint16_t base, bool verbose, int forcedChannel)
         else
         {
             s_pendingValid[i] = false;
+            s_stale[i]        = 0;
             s_lastGood[i]     = val;
             s_lastGoodValid[i] = true;
         }
