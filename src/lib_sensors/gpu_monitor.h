@@ -40,8 +40,10 @@ struct GpuMetrics
 };
 
 class AmdMonitor; // Forward declaration, defined in amd_monitor.h
+class IntelMonitor; // Forward declaration, defined in intel_monitor.h
 
-// Collects GPU metrics for all GPUs (NVIDIA via NVML/NVAPI, AMD via ADL).
+// Collects GPU metrics for all GPUs (NVIDIA via NVML/NVAPI, AMD via ADL,
+// Intel via IGCL/DXGI on Windows and via i915-xe sysfs on Linux).
 // Primary source: NVML (nvml.dll on Windows, libnvidia-ml.so on Linux).
 // Fallback: NVAPI (nvapi64.dll on Windows) - Windows only.
 // AMD support: ADL (atiadlxx.dll on Windows).
@@ -197,6 +199,10 @@ private:
     // AMD GPU monitor - lifetime managed with GpuMonitor to avoid repeated
     // ADL/driver handle init on every poll.
     AmdMonitor* m_amdMonitor = nullptr;
+
+    // Intel GPU monitor - same reasoning: IGCL init (ctlInit with Level Zero)
+    // and the sensor handle enumeration are done once, not on every poll.
+    IntelMonitor* m_intelMonitor = nullptr;
 };
 
 #endif // GPU_MONITOR_H

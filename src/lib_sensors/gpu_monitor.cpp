@@ -3,6 +3,7 @@
 #endif
 #include "gpu_monitor.h"
 #include "amd_monitor.h"
+#include "intel_monitor.h"
 #include "power_table.h"
 #include "logger.h"
 #include <cstdio>
@@ -148,6 +149,7 @@ using FnNvAPI_QueryInterface = void* (__cdecl*)(unsigned int interfaceId);
 
 GpuMonitor::GpuMonitor()
     : m_amdMonitor(nullptr)
+    , m_intelMonitor(nullptr)
 {
     // Try NVML first - it is the primary metrics source.
     m_nvvmAvailable = LoadNvml();
@@ -173,7 +175,15 @@ GpuMonitor::GpuMonitor()
     if (m_amdMonitor && m_amdMonitor->IsAvailable())
         LOGI("AMD GPU monitor initialized.");
 
-    if (!m_nvvmAvailable && !m_available)
+    // Intel monitor: IGCL (ControlLib.dll) + DXGI on Windows. No Intel GPU or
+    // no Intel driver means the monitor reports itself unavailable.
+    m_intelMonitor = new IntelMonitor();
+    if (m_intelMonitor && m_intelMonitor->IsAvailable())
+        LOGI("Intel GPU monitor initialized.");
+
+    if (!m_nvvmAvailable && !m_available &&
+        !(m_amdMonitor && m_amdMonitor->IsAvailable()) &&
+        !(m_intelMonitor && m_intelMonitor->IsAvailable()))
         LOGI("No GPU metrics source available.");
 }
 
@@ -181,6 +191,8 @@ GpuMonitor::~GpuMonitor()
 {
     delete m_amdMonitor;
     m_amdMonitor = nullptr;
+    delete m_intelMonitor;
+    m_intelMonitor = nullptr;
     FreeNvml();
     FreeNvApi();
     if (m_hCuda)
@@ -198,10 +210,12 @@ std::vector<GpuMetrics> GpuMonitor::GetMetrics()
 
 bool GpuMonitor::IsAvailable() const
 {
-    // Availability = NVIDIA (NVML/NVAPI) OR AMD. Otherwise, on a machine with no
-    // NVIDIA GPU the whole GPU block is hidden even when ADL found an AMD card.
+    // Availability = NVIDIA (NVML/NVAPI) OR AMD OR Intel. Otherwise, on a
+    // machine with no NVIDIA GPU the whole GPU block is hidden even when ADL
+    // or IGCL found a card.
     return m_nvvmAvailable || m_available ||
-           (m_amdMonitor && m_amdMonitor->IsAvailable());
+           (m_amdMonitor && m_amdMonitor->IsAvailable()) ||
+           (m_intelMonitor && m_intelMonitor->IsAvailable());
 }
 
 void GpuMonitor::Collect()
@@ -232,6 +246,15 @@ void GpuMonitor::Collect()
         collected.insert(collected.end(),
                          std::make_move_iterator(amdMetrics.begin()),
                          std::make_move_iterator(amdMetrics.end()));
+    }
+
+    // Merge Intel GPU metrics (if any).
+    if (m_intelMonitor && m_intelMonitor->IsAvailable())
+    {
+        std::vector<GpuMetrics> intelMetrics = m_intelMonitor->GetMetrics();
+        collected.insert(collected.end(),
+                         std::make_move_iterator(intelMetrics.begin()),
+                         std::make_move_iterator(intelMetrics.end()));
     }
 
     // CUDA index labels: enumerate once through the CUDA driver API, then map

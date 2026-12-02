@@ -1,5 +1,6 @@
 #include "gpu_monitor.h"
 #include "amd_monitor.h"
+#include "intel_monitor.h"
 #include "power_table.h"
 #include "platform.h"
 #include "logger.h"
@@ -164,6 +165,7 @@ static void AppendUndrivenNvidia(std::vector<GpuMetrics>& out)
 
 GpuMonitor::GpuMonitor()
     : m_amdMonitor(nullptr)
+    , m_intelMonitor(nullptr)
 {
     // NVML is cross-platform and IS available under WSL2/Linux: NVIDIA ships
     // /usr/lib/wsl/lib/libnvidia-ml.so.1 and nvidia-smi works there. NVAPI is
@@ -188,12 +190,19 @@ GpuMonitor::GpuMonitor()
     m_amdMonitor = new AmdMonitor();
     if (m_amdMonitor && m_amdMonitor->IsAvailable())
         LOGI("AMD GPU monitor initialized (Linux).");
+
+    // Intel monitor: i915/xe hwmon and the driver PMU (Linux).
+    m_intelMonitor = new IntelMonitor();
+    if (m_intelMonitor && m_intelMonitor->IsAvailable())
+        LOGI("Intel GPU monitor initialized (Linux).");
 }
 
 GpuMonitor::~GpuMonitor()
 {
     delete m_amdMonitor;
     m_amdMonitor = nullptr;
+    delete m_intelMonitor;
+    m_intelMonitor = nullptr;
     FreeNvml();
     if (m_hCuda)
     {
@@ -210,12 +219,14 @@ std::vector<GpuMetrics> GpuMonitor::GetMetrics()
 
 bool GpuMonitor::IsAvailable() const
 {
-    // Availability = NVIDIA (NVML) OR AMD. Otherwise, on a system without the
-    // NVIDIA driver the whole GPU block is hidden even when an amdgpu card is
-    // found and read. On Linux m_available means "NVIDIA visible on PCI, but
-    // NVML is unavailable" (the card is shown with N/A metrics).
+    // Availability = NVIDIA (NVML) OR AMD OR Intel. Otherwise, on a system
+    // without the NVIDIA driver the whole GPU block is hidden even when an
+    // amdgpu or an i915/xe card is found and read. On Linux m_available means
+    // "NVIDIA visible on PCI, but NVML is unavailable" (the card is shown with
+    // N/A metrics).
     return m_nvvmAvailable || m_available ||
-           (m_amdMonitor && m_amdMonitor->IsAvailable());
+           (m_amdMonitor && m_amdMonitor->IsAvailable()) ||
+           (m_intelMonitor && m_intelMonitor->IsAvailable());
 }
 
 void GpuMonitor::Collect()
@@ -239,6 +250,15 @@ void GpuMonitor::Collect()
         collected.insert(collected.end(),
                          std::make_move_iterator(amdMetrics.begin()),
                          std::make_move_iterator(amdMetrics.end()));
+    }
+
+    // Merge Intel GPU metrics (if any).
+    if (m_intelMonitor && m_intelMonitor->IsAvailable())
+    {
+        std::vector<GpuMetrics> intelMetrics = m_intelMonitor->GetMetrics();
+        collected.insert(collected.end(),
+                         std::make_move_iterator(intelMetrics.begin()),
+                         std::make_move_iterator(intelMetrics.end()));
     }
 
     // NVML returned no device at all (no driver, or it is not visible): append
