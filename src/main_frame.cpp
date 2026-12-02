@@ -1335,24 +1335,16 @@ void MainFrame::OnTimer(wxTimerEvent&)
 			{
 				// The label's average counts only the samples in which some
 				// server generated - the same rule as the per-server averages in
-				// the rows - and only inside the sliding window of
-				// kLlmTokWindow. The plotted curve keeps the idle samples (idle
-				// has to stay visible in the strip), while the average describes
-				// the speed of the generating model, not the duty cycle of the
-				// session and not the history of every model that was ever
-				// loaded in this run.
+				// the rows - and the window is measured in those samples, so it
+				// covers the last five minutes of generation and slides one
+				// sample at a time. The plotted curve keeps the idle samples
+				// (idle has to stay visible in the strip), while the average
+				// describes the speed of the generating model; a pause neither
+				// adds nor removes samples, so the header keeps its last value.
 				if (sumGen > 0.0)
-				{
-					m_llmTokWin.emplace_back(std::chrono::steady_clock::now(),
-					                         sumGen);
-				}
-				while (!m_llmTokWin.empty() &&
-				       (m_llmTokWin.front().first <=
-					        std::chrono::steady_clock::now() - kLlmTokWindow ||
-				        m_llmTokWin.size() > 1200u))
-				{
+					m_llmTokWin.push_back(sumGen);
+				while (m_llmTokWin.size() > kLlmTokWindowSamples)
 					m_llmTokWin.pop_front();
-				}
 				if (!m_llmTokGraph->IsShown())
 				{
 					// Respect the View menu: show only when the user has not
@@ -1375,9 +1367,8 @@ void MainFrame::OnTimer(wxTimerEvent&)
 				if (m_llmTokWin.size() >= 2)
 				{
 					double winSum = 0.0;
-					for (const std::pair<std::chrono::steady_clock::time_point,
-					                      double>& s : m_llmTokWin)
-						winSum += s.second;
+					for (const double s : m_llmTokWin)
+						winSum += s;
 					tokAvg = wxString::Format("avg %.1f",
 						winSum / static_cast<double>(m_llmTokWin.size()));
 				}

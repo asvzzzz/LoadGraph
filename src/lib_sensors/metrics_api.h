@@ -33,10 +33,11 @@ struct LlmData {
     std::string model;                // first loaded model name
     int         modelCount      = 0;
     double      genTokPerSec    = -1.0;
-    // Mean of this server's generating samples inside the sliding window of the
-    // monitor (5 min), and how many samples that window holds. Computed in the
-    // sensor layer so every surface prints the same number; -1 / 0 = not enough
-    // samples yet.
+    // Mean of this server's generating samples over the five most recent
+    // minutes it spent generating (the window is counted in generating samples,
+    // so it survives an idle period and keeps its last value), and how many
+    // samples that window holds. Computed in the sensor layer so every surface
+    // prints the same number; -1 / 0 = not enough samples yet.
     double      avgTokPerSec    = -1.0;
     long long   avgSamples      = 0;
     double      promptTokPerSec = -1.0;

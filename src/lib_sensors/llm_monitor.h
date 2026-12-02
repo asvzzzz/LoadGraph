@@ -29,11 +29,13 @@ struct LlmServerMetrics
     std::string model;                // first loaded model name, empty = unknown
     int         modelCount    = 0;    // loaded models reported by the server
     double      genTokPerSec  = -1.0; // generated tokens/s, -1 = N/A
-    // Mean throughput of THIS server over the recent past (see kAvgWindowMs in
-    // llm_monitor.cpp): only the samples in which it actually generated are
-    // counted, and the window slides, so loading a faster model moves the number
-    // within minutes instead of keeping the mean of everything the program has
-    // ever seen. avgSamples is how many samples the window holds; viewers print
+    // Mean throughput of THIS server over the five most recent minutes it spent
+    // generating (see kAvgWindowSamples in llm_monitor.cpp): only the samples in
+    // which it actually generated are counted, and the window slides sample by
+    // sample instead of restarting every five minutes. Idle time neither adds
+    // nor removes samples, so after a run stops the last working average stays -
+    // it describes the model that was generating, not the wall clock.
+    // avgSamples is how many generating samples the window holds; viewers print
     // the average from the second one on, so a single sample is not a trend.
     double      avgTokPerSec  = -1.0;
     long long   avgSamples    = 0;
@@ -188,12 +190,14 @@ private:
         // Last rate-only refresh of this port (see kRateTtlMs), steady_clock
         // ms; 0 = not refreshed yet (the next metrics tick does it).
         long long            rateMs = 0;
-        // Sliding window of this server's generating samples: steady_clock ms
-        // and the throughput of that sample, oldest first. Fed once per metrics
-        // tick from Collect(), pruned to kAvgWindowMs, and reduced into
-        // info.avgTokPerSec / info.avgSamples. Bounded by the tick period, so
-        // the hard cap only guards against a caller that started ticking faster.
-        std::deque<std::pair<long long, double>> avgWin;
+        // Window of this server's generating samples: the throughput of each
+        // sample, oldest first. Fed once per metrics tick, and it only ever
+        // holds generating ticks, so its length IS generation time: kAvgWindow-
+        // Samples entries are five minutes of work. Sliding, not bucketed - at
+        // any moment the average covers the five most recent minutes this
+        // server spent generating. An idle period neither adds nor drops
+        // anything, so the last working average simply stays on screen.
+        std::deque<double> avgWin;
     };
 
     // Plain HTTP/1.1 GET over TCP to 127.0.0.1:port (no TLS - all the probe

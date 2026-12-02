@@ -267,14 +267,16 @@ let fanChart      = null;
 let totalPowerChart = null;
 let llmGpuChart   = null;   // summed LLM-process GPU % (fixed-height strip)
 let llmTokChart   = null;   // summed generated tokens/s (fixed-height strip)
-// Sliding window of the samples in which at least one server generated:
-// [stampMs, tokens/s] pairs, oldest first. Its mean is what the strip label
-// shows ("Tokens/s <current> avg <mean>"). The window slides on purpose: the
-// mean of a whole browser session describes every model that was ever loaded
-// during it, not the one generating now. Same horizon as the per-server "avg"
-// of the rows, which the monitor itself computes (and sends as avg_tok_s).
+// Window of the samples in which at least one server generated, one entry per
+// updateLlm call, oldest first. Its mean is what the strip label shows
+// ("Tokens/s <current> avg <mean>"). The window is counted in generating
+// samples, so LLM_TOK_WINDOW_SAMPLES entries are five minutes of generation: it
+// slides one sample at a time, and an idle period neither adds nor drops
+// anything - the label keeps the last working average across a pause. Same rule
+// as the per-server "avg" of the rows, which the monitor itself computes (and
+// sends as avg_tok_s).
 let llmTokWin = [];
-const LLM_TOK_WINDOW_MS = 300000;
+const LLM_TOK_WINDOW_SAMPLES = 300;
 let llmCardHtml   = null;   // last HTML updateLlm() wrote into the card
 let llmStripColors = false; // label palette custom properties applied once
 
@@ -671,18 +673,16 @@ function updateLlm(d) {
   }
   // One sample of the strip's average per updateLlm call, and only when some
   // server actually generated: a mean over idle samples is a duty cycle, not a
-  // speed. The window then drops whatever is older than LLM_TOK_WINDOW_MS, so
-  // the label describes the model that is generating now; the curve keeps the
-  // idle samples so idle stays visible.
-  if (anyRate && tokSum > 0) llmTokWin.push([Date.now(), tokSum]);
-  while (llmTokWin.length > 0 &&
-         (llmTokWin[0][0] <= Date.now() - LLM_TOK_WINDOW_MS ||
-          llmTokWin.length > 1200))
-      llmTokWin.shift();
+  // speed. The window keeps the most recent LLM_TOK_WINDOW_SAMPLES such samples
+  // (five minutes of generation) and slides one sample at a time, so the label
+  // describes the model generating now; a pause leaves it untouched. The curve
+  // keeps the idle samples so idle stays visible.
+  if (anyRate && tokSum > 0) llmTokWin.push(tokSum);
+  while (llmTokWin.length > LLM_TOK_WINDOW_SAMPLES) llmTokWin.shift();
   var llmTokWinAvg = 0;
   if (llmTokWin.length >= 2) {
       var wsum = 0;
-      for (var w = 0; w < llmTokWin.length; w++) wsum += llmTokWin[w][1];
+      for (var w = 0; w < llmTokWin.length; w++) wsum += llmTokWin[w];
       llmTokWinAvg = wsum / llmTokWin.length;
   }
   var gpuSum = gpuFlat;

@@ -3,10 +3,8 @@
 
 #include <wx/wx.h>
 #include <wx/sizer.h>
-#include <chrono>
 #include <deque>
 #include <unordered_map>
-#include <utility>
 #include <wx/timer.h>
 #include <map>
 #include "metrics_api.h"
@@ -204,15 +202,14 @@ private:
 
     // Average of the Tokens/s samples in which at least one server generated
     // (idle samples are excluded), shown by the strip header
-    // ("Tokens/s 46.9 avg 46.9"). The window slides over the last
-    // kLlmTokWindow, because a mean over the whole session is not what the
-    // header looks like next to a live curve: a row once read "gen 92.1,
-    // avg 62.9" for hours after a faster model had been loaded. Kept here
-    // instead of re-walking the 60-point chart buffer, which drops old samples
-    // on purpose.
-    std::deque<std::pair<std::chrono::steady_clock::time_point, double>>
-                    m_llmTokWin;
-    static constexpr std::chrono::minutes kLlmTokWindow{ 5 };
+    // ("Tokens/s 46.9 avg 46.9"). The window is measured in generating samples,
+    // one per timer tick, so kLlmTokWindowSamples entries are five minutes of
+    // generation; it slides sample by sample, and an idle period neither adds
+    // nor drops anything, which keeps the last working average on the header
+    // across a pause. Kept here instead of re-walking the 60-point chart buffer,
+    // which drops old samples on purpose.
+    std::deque<double> m_llmTokWin;
+    static constexpr size_t kLlmTokWindowSamples = 300;
 
     // Adds the CPU fan chart to the CPU Temp row when the fan sensor starts
     // reporting data: it can appear only after the UI was built, and the web
