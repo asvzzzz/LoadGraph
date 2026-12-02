@@ -1237,30 +1237,21 @@ void MainFrame::OnTimer(wxTimerEvent&)
 			// closes, so 0 at that moment means "not yet measured".
 			if (l.genTokPerSec >= 0.0)
 			{
-				// One accumulator pair per server: a row must never print
-				// another server's average (key kind@port, the same identity
-				// the HTTP API and the web card use).
-				const std::string key = l.kind + "@" + std::to_string(l.port);
-				LlmAvg& a = m_llmAvg[key];
-				// Only the readings in which this server actually generated are
-				// averaged. Averaging the idle zeros as well answers a different
-				// question ("how much of the run was spent generating") and made
-				// the number decay by 1/seconds while nothing ran, which read as
-				// a falling speed.
-				if (l.genTokPerSec > 0.0)
-				{
-					a.sum += l.genTokPerSec;
-					++a.n;
-				}
-				// "gen <current>, avg <mean of this server's active readings>
-				// t/s" - printed from the second active reading on, so a single
-				// sample is not passed off as a trend.
+				// The average comes from the monitor, over this server's own
+				// generating samples inside a sliding window (5 min): one
+				// accumulator per surface would make the GUI, the TTY and the
+				// dashboard drift apart, and an average over the whole process
+				// lifetime describes the models of the past, not the one that
+				// is loaded now.
+				// "gen <current>, avg <mean of this server's recent active
+				// readings> t/s" - printed from the second sample of the window
+				// on, so a single sample is not passed off as a trend.
 				const bool measuring = (l.genTokPerSec == 0.0 && l.generating);
-				const bool hasAvg    = (a.n >= 2);
+				const bool hasAvg    = (l.avgSamples >= 2 && l.avgTokPerSec >= 0.0);
 				wxString seg = " | gen";
 				if (measuring) seg += " measuring";
 				else           seg += wxString::Format(" %.1f", l.genTokPerSec);
-				if (hasAvg)    seg += wxString::Format(", avg %.1f", a.sum / a.n);
+				if (hasAvg)    seg += wxString::Format(", avg %.1f", l.avgTokPerSec);
 				// The unit belongs at the end of the pair, and is left out of
 				// a bare "measuring" (there is no number to attach it to).
 				if (!measuring || hasAvg) seg += " t/s";
@@ -1344,13 +1335,23 @@ void MainFrame::OnTimer(wxTimerEvent&)
 			{
 				// The label's average counts only the samples in which some
 				// server generated - the same rule as the per-server averages in
-				// the rows. The plotted curve keeps the idle samples (idle has
-				// to stay visible in the strip), while the average describes the
-				// speed of a generating server, not the duty cycle of the run.
+				// the rows - and only inside the sliding window of
+				// kLlmTokWindow. The plotted curve keeps the idle samples (idle
+				// has to stay visible in the strip), while the average describes
+				// the speed of the generating model, not the duty cycle of the
+				// session and not the history of every model that was ever
+				// loaded in this run.
 				if (sumGen > 0.0)
 				{
-					m_llmTokSum += sumGen;
-					++m_llmTokN;
+					m_llmTokWin.emplace_back(std::chrono::steady_clock::now(),
+					                         sumGen);
+				}
+				while (!m_llmTokWin.empty() &&
+				       (m_llmTokWin.front().first <=
+					        std::chrono::steady_clock::now() - kLlmTokWindow ||
+				        m_llmTokWin.size() > 1200u))
+				{
+					m_llmTokWin.pop_front();
 				}
 				if (!m_llmTokGraph->IsShown())
 				{
@@ -1370,10 +1371,17 @@ void MainFrame::OnTimer(wxTimerEvent&)
 				m_llmTokGraph->AddPoint(sumGen);
 				// Same average over the same samples the strip plots, shown in
 				// its header like the web label "Tokens/s 35.3 t/s avg 35.2".
-				m_llmTokGraph->SetExtraReadout(
-					(m_llmTokN >= 2)
-						? wxString::Format("avg %.1f", m_llmTokSum / m_llmTokN)
-						: wxString());
+				wxString tokAvg;
+				if (m_llmTokWin.size() >= 2)
+				{
+					double winSum = 0.0;
+					for (const std::pair<std::chrono::steady_clock::time_point,
+					                      double>& s : m_llmTokWin)
+						winSum += s.second;
+					tokAvg = wxString::Format("avg %.1f",
+						winSum / static_cast<double>(m_llmTokWin.size()));
+				}
+				m_llmTokGraph->SetExtraReadout(tokAvg);
 			}
 			else if (m_llmTokGraph->IsShown())
 			{

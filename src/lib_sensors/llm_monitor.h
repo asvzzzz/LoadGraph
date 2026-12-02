@@ -5,9 +5,11 @@
 #include "gpu_proc_monitor.h"
 
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 // Metrics of one detected local LLM inference server. Only localhost GETs are
@@ -27,6 +29,14 @@ struct LlmServerMetrics
     std::string model;                // first loaded model name, empty = unknown
     int         modelCount    = 0;    // loaded models reported by the server
     double      genTokPerSec  = -1.0; // generated tokens/s, -1 = N/A
+    // Mean throughput of THIS server over the recent past (see kAvgWindowMs in
+    // llm_monitor.cpp): only the samples in which it actually generated are
+    // counted, and the window slides, so loading a faster model moves the number
+    // within minutes instead of keeping the mean of everything the program has
+    // ever seen. avgSamples is how many samples the window holds; viewers print
+    // the average from the second one on, so a single sample is not a trend.
+    double      avgTokPerSec  = -1.0;
+    long long   avgSamples    = 0;
     // A request is being served right now. Live signal, separate from the rate:
     // llama.cpp publishes its throughput only when a completion finishes, so
     // while a request runs the rate is legitimately 0 - the viewers then say
@@ -178,6 +188,12 @@ private:
         // Last rate-only refresh of this port (see kRateTtlMs), steady_clock
         // ms; 0 = not refreshed yet (the next metrics tick does it).
         long long            rateMs = 0;
+        // Sliding window of this server's generating samples: steady_clock ms
+        // and the throughput of that sample, oldest first. Fed once per metrics
+        // tick from Collect(), pruned to kAvgWindowMs, and reduced into
+        // info.avgTokPerSec / info.avgSamples. Bounded by the tick period, so
+        // the hard cap only guards against a caller that started ticking faster.
+        std::deque<std::pair<long long, double>> avgWin;
     };
 
     // Plain HTTP/1.1 GET over TCP to 127.0.0.1:port (no TLS - all the probe

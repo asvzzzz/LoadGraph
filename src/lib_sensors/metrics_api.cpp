@@ -191,6 +191,8 @@ std::vector<LlmData> MetricsGetLlm()
         d.model          = m.model;
         d.modelCount     = m.modelCount;
         d.genTokPerSec   = m.genTokPerSec;
+        d.avgTokPerSec   = m.avgTokPerSec;
+        d.avgSamples     = m.avgSamples;
         d.promptTokPerSec = m.promptTokPerSec;
         d.nCtx           = m.nCtx;
         d.ctxUsed        = m.ctxUsed;

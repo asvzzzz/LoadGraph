@@ -55,6 +55,15 @@ static const long long kPidTtlMs   = 60000;
 // A finished Strata monitor request entry still represents "the current
 // exchange" for this long; after that its rate is dropped (idle).
 static const long long kReqFreshMs   = 10000;
+// Horizon of the "avg" the rows show. Only the samples in which the server was
+// actually generating enter the window, and the window slides: the mean over a
+// process lifetime is not a property of the model that is loaded now (measured:
+// a row read "gen 92.1, avg 62.9" for a long time after a faster model had been
+// loaded, because 62.9 was the mean of everything the program had ever seen).
+static const long long kAvgWindowMs  = 300000;
+// Memory bound of that window: at the 1 s metrics tick it holds 300 samples, so
+// the cap only matters if a caller ever starts ticking much faster.
+static const size_t    kAvgWindowMaxSamples = 1200;
 // monitor.mjs initializes context.maxTokens to this built-in default and
 // only updates it when the host itself loaded the model; with an
 // externally started engine it stays a placeholder (see the ctx
@@ -518,6 +527,39 @@ void LlmMonitor::Collect()
         if (st.rateMs != 0 && nowMs - st.rateMs < kRateTtlMs) continue;
         st.rateMs = nowMs;
         RefreshRates(port, st);
+    }
+
+    // Sliding-window average of the generating samples of every live server
+    // (see kAvgWindowMs). Computed here, once per tick, because this is the
+    // point where each port holds its current throughput - refreshed either by
+    // the classification chain or by the rate pass above. The viewers only
+    // format these numbers, so the GUI line, the TTY line and the dashboard
+    // card cannot drift apart.
+    for (const int port : m_ports)
+    {
+        PortState& st = m_state[port];
+        if (!st.hadServer || !st.info.alive) continue;
+        if (st.info.genTokPerSec > 0.0)
+            st.avgWin.push_back(std::make_pair(nowMs, st.info.genTokPerSec));
+        while (!st.avgWin.empty() &&
+               (nowMs - st.avgWin.front().first > kAvgWindowMs ||
+                st.avgWin.size() > kAvgWindowMaxSamples))
+        {
+            st.avgWin.pop_front();
+        }
+        if (st.avgWin.size() >= 2)
+        {
+            double sum = 0.0;
+            for (const std::pair<long long, double>& s : st.avgWin)
+                sum += s.second;
+            st.info.avgTokPerSec = sum / static_cast<double>(st.avgWin.size());
+            st.info.avgSamples   = static_cast<long long>(st.avgWin.size());
+        }
+        else
+        {
+            st.info.avgTokPerSec = -1.0;
+            st.info.avgSamples   = 0;
+        }
     }
 
     std::vector<LlmServerMetrics> res;

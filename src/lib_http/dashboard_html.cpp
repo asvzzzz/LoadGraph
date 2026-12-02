@@ -267,9 +267,14 @@ let fanChart      = null;
 let totalPowerChart = null;
 let llmGpuChart   = null;   // summed LLM-process GPU % (fixed-height strip)
 let llmTokChart   = null;   // summed generated tokens/s (fixed-height strip)
-let llmTokSum = 0;          // average of the generating samples: the strip label
-let llmTokN = 0;            // shows "Tokens/s <current> avg <mean>"
-let llmAvg = {};            // per-server averages of generating samples, "kind@port"
+// Sliding window of the samples in which at least one server generated:
+// [stampMs, tokens/s] pairs, oldest first. Its mean is what the strip label
+// shows ("Tokens/s <current> avg <mean>"). The window slides on purpose: the
+// mean of a whole browser session describes every model that was ever loaded
+// during it, not the one generating now. Same horizon as the per-server "avg"
+// of the rows, which the monitor itself computes (and sends as avg_tok_s).
+let llmTokWin = [];
+const LLM_TOK_WINDOW_MS = 300000;
 let llmCardHtml   = null;   // last HTML updateLlm() wrote into the card
 let llmStripColors = false; // label palette custom properties applied once
 
@@ -597,13 +602,13 @@ function llmRow(s) {
       parts.push(cell('slots', (s.slots_busy >= 0 ? s.slots_busy : '?') +
                                 '/' + s.slots_total, null));
   if (s.gen_tok_s >= 0) {
-      // "gen <current>, avg <mean> t/s" - the average belongs to this server
-      // only, over the readings in which it actually generated (the same rule
-      // the Tokens/s label uses), and appears from the second such reading on
-      // so a single sample is not shown as a trend. Same shape as the GUI line.
-      var acc = llmAvg[s.kind + '@' + s.port];
-      var hasAvg = !!(acc && acc.n >= 2);
-      var avgNum = hasAvg ? (acc.sum / acc.n).toFixed(1) : '';
+      // "gen <current>, avg <mean> t/s" - the average is computed by the monitor
+      // for this server alone, over its generating samples inside a sliding
+      // window (the same rule the Tokens/s label uses), and appears from the
+      // second sample of that window on, so a single sample is not shown as a
+      // trend. Same shape and same number as the GUI line and the TTY line.
+      var hasAvg = (s.avg_samples >= 2 && s.avg_tok_s >= 0);
+      var avgNum = hasAvg ? s.avg_tok_s.toFixed(1) : '';
       // A busy server that has not measured a completion yet legitimately
       // reports 0 throughput - say what is happening instead of "0.0 t/s".
       if (s.gen_tok_s === 0 && s.generating)
@@ -662,23 +667,24 @@ function updateLlm(d) {
       }
       if (arr[i].gen_tok_s >= 0) {
           tokSum += arr[i].gen_tok_s; anyRate = true;
-          // Per-server average, accumulated here where this server's reading is
-          // sampled once per update - and only for a reading in which the server
-          // actually generated: a mean over idle zeros is a duty cycle that
-          // decays by 1/seconds while nothing runs.
-          if (arr[i].gen_tok_s > 0) {
-              var akey = arr[i].kind + '@' + arr[i].port;
-              var acc  = llmAvg[akey];
-              if (!acc) { acc = { sum: 0, n: 0 }; llmAvg[akey] = acc; }
-              acc.sum += arr[i].gen_tok_s; ++acc.n;
-          }
       }
   }
-  // Average of the samples in which at least one server generated, accumulated
-  // exactly where the strip's sample is produced (once per updateLlm call). The
-  // curve keeps the idle samples so idle stays visible; the average describes
-  // the speed of a generating server, not the duty cycle of the session.
-  if (anyRate && tokSum > 0) { llmTokSum += tokSum; ++llmTokN; }
+  // One sample of the strip's average per updateLlm call, and only when some
+  // server actually generated: a mean over idle samples is a duty cycle, not a
+  // speed. The window then drops whatever is older than LLM_TOK_WINDOW_MS, so
+  // the label describes the model that is generating now; the curve keeps the
+  // idle samples so idle stays visible.
+  if (anyRate && tokSum > 0) llmTokWin.push([Date.now(), tokSum]);
+  while (llmTokWin.length > 0 &&
+         (llmTokWin[0][0] <= Date.now() - LLM_TOK_WINDOW_MS ||
+          llmTokWin.length > 1200))
+      llmTokWin.shift();
+  var llmTokWinAvg = 0;
+  if (llmTokWin.length >= 2) {
+      var wsum = 0;
+      for (var w = 0; w < llmTokWin.length; w++) wsum += llmTokWin[w][1];
+      llmTokWinAvg = wsum / llmTokWin.length;
+  }
   var gpuSum = gpuFlat;
   if (hasAd)
       for (var k in gpuAd) if (Object.prototype.hasOwnProperty.call(gpuAd, k))
@@ -697,7 +703,7 @@ function updateLlm(d) {
   if (showTok)
       readouts.push('<div class="val-row"><span class="lb-tok">Tokens/s</span>' +
                     ' <span class="val-val">' + tokSum.toFixed(1) +
-                    (llmTokN >= 2 ? ' avg ' + (llmTokSum / llmTokN).toFixed(1) : '') +
+                    (llmTokWin.length >= 2 ? ' avg ' + llmTokWinAvg.toFixed(1) : '') +
                     '</span></div>');
   if (gpuSum >= 0)
       readouts.push('<div class="val-row"><span class="lb-gpu">LLM GPU</span>' +

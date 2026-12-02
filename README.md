@@ -77,7 +77,7 @@ lmstudio @1234 | model unloaded | tps not exposed | GPU 0% | VRAM 1.8 GB
 | `+N more` | how many additional models the server has loaded |
 | `ctx used/total` | context fill / window size, in tokens with **1k = 1024** (`524288` prints as `512k`); the bare size when the server does not report the fill |
 | `slots busy/total` | parallel slots (`llama.cpp` `-np`, LM Studio `config.parallel`); `?/N` when the total is known but the busy count is not published |
-| `gen`, `avg` | generated tokens/s right now, and the mean over the readings in which this server actually generated. `gen measuring` while a request runs and no rate has been measured yet |
+| `gen`, `avg` | generated tokens/s right now, and the mean of the readings in which this server actually generated **inside the last 5 minutes** (a sliding window; `avg` appears from the second sample of that window on). `gen measuring` while a request runs and no rate has been measured yet |
 | `prompt` | prompt-processing tokens/s; `prompt idle` is a *measured* idle, not a missing value |
 | `GPU`, `VRAM` | utilization and charged video memory of the server's process tree (see [Attribution](#attribution)) |
 
@@ -123,19 +123,20 @@ These numbers describe what the OS charges to the server's processes. A model re
 
 ### Web dashboard, JSON and history
 
-The web card mirrors the GUI line cell by cell, and adds two strips with their own labels: `Tokens/s 61.3 avg 7.9` and `LLM GPU 52%`. The average shown there (and in each row) counts only the samples in which the server generated: a mean over idle readings would answer "what share of the run was spent generating" and would decay as 1/seconds while nothing runs.
+The web card mirrors the GUI line cell by cell, and adds two strips with their own labels: `Tokens/s 61.3 avg 7.9` and `LLM GPU 52%`. The average shown there (and in each row) counts only the samples in which the server generated: a mean over idle readings would answer "what share of the run was spent generating" and would decay as 1/seconds while nothing runs. Both averages look back over a sliding 5 minute window: the per-server one is computed in the monitor and shipped to every surface as `avg_tok_s` / `avg_samples` (so the GUI, the TTY and the dashboard cannot show three different numbers), and the strip label keeps its own 5 minute window of samples. Neither number is the mean of every model that was ever loaded in the run.
 
 `GET /api/metrics` carries one object per server in the `llm` array:
 
 ```jsonc
 {"kind":"strata","port":47831,"model":"Qwen3.8-Flash-Next IQ3_S","model_count":1,
- "gen_tok_s":61.3,"prompt_tok_s":54.0,"ctx":524288,"ctx_used":180224,
+ "gen_tok_s":61.3,"avg_tok_s":58.1,"avg_samples":42,"prompt_tok_s":54.0,
+ "ctx":524288,"ctx_used":180224,
  "slots_busy":-1,"slots_total":-1,"generating":false,
  "pid":52480,"gpu_percent":12.4,"vram_bytes":43724005376,"proc":"...node.exe",
  "gpu_ad":{"luid_0x..._phys_0":12.4}}
 ```
 
-Numeric fields use `-1` for N/A; `gpu_ad` (Windows only) holds the per-adapter utilization so the dashboard can merge several servers onto one card without exceeding 100 %. The `loadgraph.jsonl` history written by both builds repeats the same block once per 5 s snapshot under `llm` with the short names `kind, port, model, models, gen, prompt, ctx, ctx_used, slots_busy, slots_total, pid, gpu, vram, proc` (the instantaneous `generating` flag is not part of the history).
+Numeric fields use `-1` for N/A; `gpu_ad` (Windows only) holds the per-adapter utilization so the dashboard can merge several servers onto one card without exceeding 100 %. `avg_tok_s` and `avg_samples` are the monitor's mean of this server's generating readings inside its sliding 5 minute window and how many readings that window holds; the viewers print `avg` from the second reading on. The `loadgraph.jsonl` history written by both builds repeats the same block once per 5 s snapshot under `llm` with the short names `kind, port, model, models, gen, prompt, ctx, ctx_used, slots_busy, slots_total, pid, gpu, vram, proc` (the instantaneous `generating` flag is not part of the history).
 
 ## Screenshots
 
@@ -495,7 +496,7 @@ src/lib_theme/
 - **Local LLM servers (Strata)** - `outputTps` / `promptTps` come from the host's `/api/monitor` and exist only for an engine that this host started and supervises. For an engine launched elsewhere the host reports `engine.running=false` / `metricsSource=none`, and the rate honestly stays N/A. The context window of such an engine is taken from Strata's own launch records (`--max-context` in its `procs/<pid>.json`); the context *fill* falls back to the newest served request (`tokensIn + tokensOut`, capped at the window size), so it can lag the engine's internal state by one request.
 - **Local LLM servers (Ollama, LM Studio)** - neither publishes a throughput API, so their `gen` / `prompt` fields are N/A by design; the GPU and VRAM columns are the activity signal for them. LM Studio names its slot total (`config.parallel`) but never says how many slots are busy, hence the `?/4` shape.
 - **Local LLM servers - GPU attribution** - utilization and VRAM are what the OS charges to the server's process tree. On Windows that is the WDDM per-process accounting Task Manager uses: the busiest engine of the busiest adapter, so a process is never above 100 % but the figure is a lower bound for work the driver books elsewhere (a model loaded and idle still holds its VRAM). On Linux NVML gives the charged VRAM only, so per-process utilization is N/A there.
-- **Local LLM servers - average** - the `avg` next to a rate is the mean of the readings in which the server generated, weighted by how long each value stayed on screen (a reading is held for 10 s). It is not tokens/second averaged over the whole session, and it deliberately does not decay while nothing runs; the exact per-token mean for llama.cpp servers is a separate quantity (`d tokens / d measured seconds` over the run) and is not what this field shows.
+- **Local LLM servers - average** - the `avg` next to a rate is the mean of the readings in which the server generated, weighted by how long each value stayed on screen (a reading is held for 10 s), inside a sliding 5 minute window. It is not tokens/second averaged over the whole session, and it does not decay while nothing runs. The window is what keeps the number attached to the model that is loaded now: a row once read `gen 92.1, avg 62.9` for hours, because 62.9 was the mean of every generation the program had ever seen. Five minutes without any generation empties the window, so `avg` leaves the row until the next measured completion - which is what "average of the recent past" means. The exact per-token mean for llama.cpp servers (`d tokens / d measured seconds` over the run) stays a separate quantity and is not shown here.
 - **Local LLM servers - endpoint shapes** - classification relies on endpoint shapes verified on live servers; none of these endpoints is a stable documented API. A vendor update that changes them makes a row degrade to N/A fields (or drop out until it is reclassified), never to a guess. An Unsloth Studio token cannot be discovered (it is hashed inside a locked SQLite) and must be set as `8888:sk-...`; its presence on a port is still recognized through the launcher's marker file.
 - **Local LLM servers - scope** - only `127.0.0.1` listeners are probed, so a server running on another machine is out of scope by design.
 - **Intel GPU** — not supported.

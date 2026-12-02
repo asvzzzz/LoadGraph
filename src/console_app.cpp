@@ -428,12 +428,10 @@ static std::string BuildFrame(const CpuMetrics& cpu, const RamMetrics& ram,
     // exact only when the server exposes them (llama.cpp --metrics); for
     // Ollama / LM Studio only the loaded model is shown, never an estimate.
     {
-        // Session averages of the generated rate: one pair of accumulators per
-        // server, keyed by kind@port, so a row can never show another server's
-        // average (a static inside this loop would be ONE object for the whole
-        // process, not one per row).
-        struct LlmAvg { double sum = 0.0; long long n = 0; };
-        static std::map<std::string, LlmAvg> s_llmAvg;
+        // The per-server average is computed by the monitor (sliding window over
+        // this server's generating samples), so the TTY, the GUI and the
+        // dashboard print the same number and none of them carries a session
+        // long accumulator of its own.
         const std::vector<LlmData> llms = MetricsGetLlm();
         for (const auto& l : llms)
         {
@@ -451,28 +449,15 @@ static std::string BuildFrame(const CpuMetrics& cpu, const RamMetrics& ram,
                 double gPct = l.genTokPerSec / s_llmPeak * 100.0;
                 const std::string bar = BuildProgress("Gen", gPct, barCols);
                 out += "\n" + cLlm + bar + " " + cReset;
-                // One window per server: this row's own readings, plus the
-                // shared count for the "enough readings" decision. Printed from
-                // the second reading on, so one sample is not shown as a trend.
-                // One accumulator pair per server, keyed by the monitor's row
-                // identity (kind@port). The header string cannot be the key: it
-                // grows an " x<N>" suffix when the loaded model count changes,
-                // which would silently restart that row's average.
-                LlmAvg& a = s_llmAvg[l.kind + "@" + std::to_string(l.port)];
-                // Only the readings in which this server generated are averaged:
-                // a mean over idle zeros is a duty cycle, and it decayed by
-                // 1/seconds while nothing ran (measured: 46.9 -> 28.0 over 29 s
-                // of idle with no new completion at all).
-                if (l.genTokPerSec > 0.0)
-                {
-                    a.sum += l.genTokPerSec;
-                    ++a.n;
-                }
-                // "gen <current>, avg <mean while generating> t/s" - same shape
-                // as the GUI line and the web card; printed from the second
-                // active reading on so one sample is not shown as a trend.
+                // "gen <current>, avg <mean of this server's recent generating
+                // readings> t/s" - same shape as the GUI line and the web card.
+                // The window belongs to the monitor (see kAvgWindowMs), it holds
+                // only the readings in which this server generated, and the row
+                // prints it from the second sample on, so one sample is not
+                // shown as a trend.
                 const bool measuring = (l.genTokPerSec == 0.0 && l.generating);
-                const bool hasAvg    = (a.n >= 2);
+                const bool hasAvg    = (l.avgSamples >= 2 &&
+                                        l.avgTokPerSec >= 0.0);
                 if (measuring)
                 {
                     // A rate of 0 while a request is running means the server
@@ -489,7 +474,7 @@ static std::string BuildFrame(const CpuMetrics& cpu, const RamMetrics& ram,
                 if (hasAvg)
                 {
                     char ab[48];
-                    snprintf(ab, sizeof(ab), ", avg %.1f", a.sum / a.n);
+                    snprintf(ab, sizeof(ab), ", avg %.1f", l.avgTokPerSec);
                     out += cDim + std::string(ab) + cReset;
                 }
                 if (!measuring || hasAvg)

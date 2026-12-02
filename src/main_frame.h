@@ -3,7 +3,10 @@
 
 #include <wx/wx.h>
 #include <wx/sizer.h>
+#include <chrono>
+#include <deque>
 #include <unordered_map>
+#include <utility>
 #include <wx/timer.h>
 #include <map>
 #include "metrics_api.h"
@@ -201,15 +204,15 @@ private:
 
     // Average of the Tokens/s samples in which at least one server generated
     // (idle samples are excluded), shown by the strip header
-    // ("Tokens/s 46.9 avg 46.9"). Kept here instead of re-walking the 60-point
-    // chart buffer, which drops old samples on purpose.
-    double      m_llmTokSum = 0.0;
-    long long   m_llmTokN   = 0;
-
-    // Same average per server (key: kind@port), so an LLM row can never print
-    // another server's average.
-    struct LlmAvg { double sum = 0.0; long long n = 0; };
-    std::map<std::string, LlmAvg> m_llmAvg;
+    // ("Tokens/s 46.9 avg 46.9"). The window slides over the last
+    // kLlmTokWindow, because a mean over the whole session is not what the
+    // header looks like next to a live curve: a row once read "gen 92.1,
+    // avg 62.9" for hours after a faster model had been loaded. Kept here
+    // instead of re-walking the 60-point chart buffer, which drops old samples
+    // on purpose.
+    std::deque<std::pair<std::chrono::steady_clock::time_point, double>>
+                    m_llmTokWin;
+    static constexpr std::chrono::minutes kLlmTokWindow{ 5 };
 
     // Adds the CPU fan chart to the CPU Temp row when the fan sensor starts
     // reporting data: it can appear only after the UI was built, and the web
