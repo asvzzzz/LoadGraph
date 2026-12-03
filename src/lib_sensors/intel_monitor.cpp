@@ -1770,10 +1770,10 @@ void IntelMonitor::OpenPmuCounters(Card& card)
         if (permissionDenied)
         {
             LOGI("Intel: perf_event_open for the %s PMU failed (errno=%d, "
-                 "perf_event_paranoid=%lld). GPU utilization needs CAP_PERFMON, "
-                 "e.g. \"sudo setcap cap_perfmon=ep <loadgraph binary>\"; until "
-                 "then the utilization stays unreported.",
-                 card.driver.c_str(), permissionErrno, paranoid);
+                 "perf_event_paranoid=%lld). The engine counters of the driver "
+                 "PMU are restricted by the kernel, and this application never "
+                 "requests elevated rights - the utilization of this card stays "
+                 "unreported.", card.driver.c_str(), permissionErrno, paranoid);
         }
         else if (otherDenied)
         {
