@@ -17,7 +17,8 @@
 // Windows: IGCL (ControlLib.dll) for the metrics, DXGI for the model name and
 // the VRAM. IGCL is installed by the Intel graphics driver package and is
 // loaded dynamically - a machine without an Intel driver pays nothing, and a
-// build without the Intel headers still links (see third_party/igcl).
+// build without the Intel driver headers still links (declarations live in
+// igcl_min.h).
 // ============================================================================
 
 #include <initguid.h>
@@ -244,10 +245,10 @@ bool IntelMonitor::LoadIgcl()
     ctl_init_args_t args{};
     args.Size       = sizeof(args);
     args.Version    = 0;
-    args.AppVersion = CTL_MAKE_VERSION(CTL_IMPL_MAJOR_VERSION, CTL_IMPL_MINOR_VERSION);
-    // Level Zero is what actually delivers the telemetry: igcl_api.h marks the
-    // flag "usually required for telemetry, performance, frequency related
-    // APIs". Without the Level Zero runtime of the driver ctlInit fails.
+    args.AppVersion = IGCL_MAKE_VERSION(IGCL_IMPL_MAJOR_VERSION, IGCL_IMPL_MINOR_VERSION);
+    // Level Zero is what actually delivers the telemetry: Intel marks the flag
+    // "usually required for telemetry, performance, frequency related APIs".
+    // Without the Level Zero runtime of the driver ctlInit fails.
     args.flags      = CTL_INIT_FLAG_USE_LEVEL_ZERO;
     memset(&args.ApplicationUID, 0, sizeof(args.ApplicationUID));
 
@@ -262,8 +263,8 @@ bool IntelMonitor::LoadIgcl()
     }
 
     LOGI("Intel: IGCL initialized, implementation version %u.%u.",
-         static_cast<unsigned>(CTL_MAJOR_VERSION(args.SupportedVersion)),
-         static_cast<unsigned>(CTL_MINOR_VERSION(args.SupportedVersion)));
+         static_cast<unsigned>(IGCL_MAJOR_OF(args.SupportedVersion)),
+         static_cast<unsigned>(IGCL_MINOR_OF(args.SupportedVersion)));
 
     OpenDxgi();
     return true;
@@ -588,7 +589,7 @@ void IntelMonitor::CollectIgcl(std::vector<GpuMetrics>& out)
 
         // Power: IGCL has no instantaneous value, the watts are the delta of
         // the energy counter - microjoules over microseconds are watts exactly
-        // (see ctl_power_energy_counter_t in igcl_api.h).
+        // (see ctl_power_energy_counter_t in igcl_min.h).
         for (PowerCounter& p : a.powers)
         {
             ctl_power_energy_counter_t en{};

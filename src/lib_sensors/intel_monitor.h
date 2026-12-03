@@ -9,14 +9,11 @@
 #include <vector>
 
 #ifdef PLATFORM_WINDOWS
-// igcl_api.h declares the entry points with __declspec(dllexport). They are
-// never called directly (the DLL is resolved at runtime), so the decoration
-// must be neutralized before the Intel header is included, otherwise the
-// linker is asked to export symbols this module does not define.
-#ifndef CTL_APIEXPORT
-#define CTL_APIEXPORT
-#endif
-#include "igcl_api.h"
+// Hand-written declarations of the IGCL calls this module uses (see
+// igcl_min.h for why the layout is pinned by static asserts). Nothing
+// third-party is added to the tree, and nothing Intel-specific is linked: the
+// library itself is resolved at runtime.
+#include "igcl_min.h"
 struct IDXGIFactory1;
 #endif
 
@@ -61,7 +58,7 @@ private:
 #ifdef PLATFORM_WINDOWS
     /// Engine activity counter plus the previous snapshot. Utilization is the
     /// delta of two snapshots, both fields are microseconds (see
-    /// ctl_engine_stats_t in igcl_api.h).
+    /// ctl_engine_stats_t in igcl_min.h).
     struct EngineCounter
     {
         ctl_engine_handle_t handle = nullptr;

@@ -241,6 +241,7 @@ set(SENSORS_SOURCES
     src/lib_sensors/amd_monitor.cpp
     src/lib_sensors/intel_monitor.h
     src/lib_sensors/intel_monitor.cpp
+    src/lib_sensors/igcl_min.h
     src/lib_sensors/ram_monitor.h
     src/lib_sensors/ram_monitor.cpp
     src/lib_sensors/storage_monitor.h
@@ -287,13 +288,6 @@ target_include_directories(loadgraph_sensors PUBLIC
 target_link_libraries(loadgraph_sensors PRIVATE loadgraph_config loadgraph_logger)
 if(WIN32)
     target_compile_definitions(loadgraph_sensors PRIVATE _CRT_SECURE_NO_WARNINGS)
-    # Intel GPU monitor: the official IGCL header from Intel's
-    # drivers.gpu.control-library repository (MIT). It is only used for the
-    # type definitions - ControlLib.dll itself is loaded at runtime, so nothing
-    # Intel-specific is linked into the binary.
-    target_include_directories(loadgraph_sensors PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/third_party/igcl
-    )
 endif()
 
 # ============================================================================
