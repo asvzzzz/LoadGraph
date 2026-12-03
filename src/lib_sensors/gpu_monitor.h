@@ -16,7 +16,13 @@
 struct GpuMetrics
 {
     std::string name;            // GPU model name
-    double      loadPercent     = 0.0;   // GPU usage percentage [0.0, 100.0]
+    // GPU usage percentage [0.0, 100.0]. -1.0 means the driver does not report
+    // it: no engine activity handles from IGCL, no PMU counters (on Linux that
+    // needs CAP_PERFMON), or a driver query that failed. Every viewer honours
+    // it - the console omits the Load bar, the web dashboard shows N/A, the GUI
+    // keeps an empty chart that reads "--", and the jsonl "type" field becomes
+    // "unknown" - so an unmeasured card never looks like an idle one.
+    double      loadPercent     = -1.0;
     double      gpuFreqMhz      = 0.0;   // Current GPU core frequency in MHz
     uint64_t    vramTotalBytes  = 0;     // Total VRAM
     uint64_t    vramUsedBytes   = 0;     // Used VRAM

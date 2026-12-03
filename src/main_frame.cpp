@@ -514,17 +514,21 @@ void MainFrame::BuildGpuSection(wxBoxSizer* container, wxWindow* parent)
 
 		// Row 1: Load + Temp.
 		wxBoxSizer* row1 = new wxBoxSizer(wxHORIZONTAL);
-		if (gpu.loadPercent >= 0.0)
-		{
-			data.loadGraph = new GraphPanel(parent, "Load", "%");
-			data.loadGraph->SetYMode(GraphYMode::Percent);
-			// Fixed 0..100% range: auto scaling showed -1..2 at idle.
-			data.loadGraph->SetYRange(0.0, 100.0);
-			data.loadGraph->SetColor(HexColor(m_cfg.gpu_load_color));
-			data.loadGraph->SetBgColor(HexColor(m_cfg.chart_bg_color));
-			row1->Add(data.loadGraph, 1, wxEXPAND | wxLEFT | wxRIGHT, 5);
-			addPanel("gpu_load", data.loadGraph);
-		}
+		// The Load chart is created even when the first sample carries no value.
+		// For Intel (IGCL engine stats, i915/xe PMU) and partly for AMD the
+		// utilization is the delta of two counter reads, so the first sample of
+		// every run is legitimately N/A (-1); the second one is not. The rows of
+		// a GPU section are fixed when the UI is built, and creating a panel
+		// later would mean restructuring those sizers, while an empty chart that
+		// reads "--" tells the truth: no measurement yet.
+		data.loadGraph = new GraphPanel(parent, "Load", "%");
+		data.loadGraph->SetYMode(GraphYMode::Percent);
+		// Fixed 0..100% range: auto scaling showed -1..2 at idle.
+		data.loadGraph->SetYRange(0.0, 100.0);
+		data.loadGraph->SetColor(HexColor(m_cfg.gpu_load_color));
+		data.loadGraph->SetBgColor(HexColor(m_cfg.chart_bg_color));
+		row1->Add(data.loadGraph, 1, wxEXPAND | wxLEFT | wxRIGHT, 5);
+		addPanel("gpu_load", data.loadGraph);
 		if (gpu.temperature >= 0.0)
 		{
 			data.tempGraph = new GraphPanel(parent, "Temp", "C");

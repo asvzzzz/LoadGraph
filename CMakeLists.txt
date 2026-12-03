@@ -242,6 +242,7 @@ set(SENSORS_SOURCES
     src/lib_sensors/intel_monitor.h
     src/lib_sensors/intel_monitor.cpp
     src/lib_sensors/igcl_min.h
+    src/lib_sensors/drm_min.h
     src/lib_sensors/ram_monitor.h
     src/lib_sensors/ram_monitor.cpp
     src/lib_sensors/storage_monitor.h

@@ -487,10 +487,15 @@ static const char* kHtmlPageBody3 = R"(
     // Row 1: Load | Temp.
     addSideBySide('Load','gpu'+i+'LoadVal','gpu'+i+'LoadChart',
                   'Temp', 'gpu'+i+'TempVal','gpu'+i+'TempChart');
-    var lcKey = 'gpu'+i+'LoadChart';
-    if (!gpuCharts[lcKey]) gpuCharts[lcKey] = makeChart(lcKey, C.gpuLoad, 100);
-    document.getElementById('gpu'+i+'LoadVal').textContent = g.load_percent.toFixed(1)+'%';
-    gpuCharts[lcKey].push(g.load_percent);
+    // load_percent < 0 means the driver does not report the utilization of this
+    // card: no chart, and the value reads N/A instead of "-1.0%".
+    var lvEl = document.getElementById('gpu'+i+'LoadVal');
+    if (g.load_percent >= 0) {
+      var lcKey = 'gpu'+i+'LoadChart';
+      if (!gpuCharts[lcKey]) gpuCharts[lcKey] = makeChart(lcKey, C.gpuLoad, 100);
+      lvEl.textContent = g.load_percent.toFixed(1)+'%';
+      gpuCharts[lcKey].push(g.load_percent);
+    } else { lvEl.textContent = 'N/A'; }
 
     var tvEl = document.getElementById('gpu'+i+'TempVal');
     if (g.temperature >= 0) {

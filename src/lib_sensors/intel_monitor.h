@@ -44,12 +44,14 @@ struct IDXGIFactory1;
 class IntelMonitor
 {
 public:
-    /// sysRoot is the mount point of sysfs, "/sys" in a normal run. It is a
-    /// parameter only because Intel GPU support is developed without Intel
-    /// hardware available: a unit harness points it at a fabricated sysfs tree
-    /// to exercise the scanning, parsing and diagnostic code. Nothing reads it
-    /// from the environment, and the Windows path ignores it.
-    explicit IntelMonitor(const char* sysRoot = "/sys");
+    /// sysRoot is the mount point of sysfs, "/sys" in a normal run. driRoot is
+    /// the directory of the DRM device nodes, "/dev/dri" in a normal run. Both
+    /// are parameters only because Intel GPU support is developed without Intel
+    /// hardware available: a unit harness points them at a fabricated sysfs tree
+    /// and a fake node directory to exercise the scanning, parsing and
+    /// diagnostic code. Nothing reads them from the environment, and the Windows
+    /// path ignores both.
+    explicit IntelMonitor(const char* sysRoot = "/sys", const char* driRoot = "/dev/dri");
     ~IntelMonitor();
 
     /// Metrics of every Intel GPU found. Empty when there is no Intel GPU or
@@ -177,15 +179,26 @@ private:
     // only by the poll thread (GpuMonitor::Collect), no mutex needed.
     bool m_diagLogged = false;
 #else
-    /// One engine busy counter of the driver PMU. Both fields are nanoseconds:
-    /// the event value is the engine busy time, time_enabled is how long the
-    /// counter has been running.
+    /// One engine activity counter of the driver PMU.
+    ///
+    /// i915: a single counter, its value is the engine busy time in
+    /// nanoseconds and time_enabled of the same read is the running window in
+    /// nanoseconds, so the ratio of the two deltas is the utilization.
+    ///
+    /// xe: the driver counts engine activity in reference-clock ticks, not in
+    /// time (drivers/gpu/drm/xe/xe_pmu.c), and one counter alone cannot be
+    /// converted without knowing that clock. The driver exposes the matching
+    /// pair "engine-active-ticks" and "engine-total-ticks", counted over the
+    /// same clock of the same engine, so the utilization is the ratio of their
+    /// deltas and the clock cancels out. fdTotal stays -1 for i915.
     struct PmuCounter
     {
-        int      fd          = -1;
+        int      fd          = -1;   // busy time (i915) / active ticks (xe)
+        int      fdTotal     = -1;   // total ticks, xe only
         bool     hasPrev     = false;
         uint64_t prevValue   = 0;
         uint64_t prevEnabled = 0;
+        uint64_t prevTotal   = 0;
     };
 
     /// Intel DRM card found in /sys/class/drm.
@@ -209,14 +222,34 @@ private:
         // One-shot "Intel diag:" dump of what this kernel actually exposes.
         bool     diagDumped = false;
         std::vector<PmuCounter> pmu;
+        // DRM render node of this card and its descriptor, kept open because the
+        // VRAM query runs every second. -1 while the node is not open; a failed
+        // query closes it so the next poll reopens it (driver reload, resume).
+        std::string renderNode;
+        int      drmFd     = -1;
+        bool     vramTried = false;
+        bool     vramQueryOk = false;   // last memory-region query result
     };
 
     bool LoadSysfs();
     void CollectSysfs(std::vector<GpuMetrics>& out);
-    /// Opens the engine "busy" counters of the driver PMU. Needs CAP_PERFMON;
+    /// Opens the engine activity counters of the driver PMU. Needs CAP_PERFMON;
     /// when it is denied the utilization stays unreported and the log says why.
     void OpenPmuCounters(Card& card);
     void ClosePmuCounters(Card& card);
+    /// VRAM total and usage from the driver memory-region query (i915
+    /// DRM_I915_QUERY_MEMORY_REGIONS, xe DRM_XE_DEVICE_QUERY_MEM_REGIONS).
+    /// Neither driver publishes memory information in sysfs, this is the only
+    /// interface that has it. Cards without device-local memory (iGPU) keep the
+    /// total at 0, which hides the VRAM panels instead of showing system RAM.
+    void QueryVram(Card& card, GpuMetrics& gm);
+    /// Opens (once) the DRM render node of the card. Returns false when the node
+    /// is missing or cannot be opened, which is logged once per card.
+    bool OpenDrm(Card& card);
+    /// DRM render node belonging to a card: /dev/dri/by-path/pci-<bdf>-render
+    /// when udev created it, otherwise the renderD node whose sysfs device is
+    /// the same PCI function as the card.
+    std::string FindRenderNode(const Card& card) const;
     /// One-shot dump of what this kernel really offers for one card: driver
     /// name and PCI ids, every hwmon attribute with its value, the DRM card
     /// attributes, and the PMU event names with their encoding. Intel GPU
@@ -224,8 +257,9 @@ private:
     /// card has to report everything the code then parses.
     void DumpEnvironment(const Card& card);
 
-    /// sysfs mount point (see the constructor comment).
+    /// sysfs mount point and DRM device node directory (see the constructor).
     std::string m_sysRoot;
+    std::string m_driRoot;
     std::vector<Card> m_cards;
 #endif
 

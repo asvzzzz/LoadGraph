@@ -54,6 +54,12 @@ static std::string Esc(const std::string& s)
 // Returns descriptive string for the "type" field.
 static std::string ClassifyGpuLoad(double load, double temp, double power, double fanPct)
 {
+    // load < 0 means the driver does not report the utilization of this card
+    // (an Intel/AMD card without PMU counters, see GpuMetrics::loadPercent).
+    // Guessing "idle" from that would be wrong - a card drawing 200 W while its
+    // utilization is unreadable is not idle - so the type is reported as such.
+    if (load < 0.0)
+        return "unknown";
     // High load + high temperature + high power = compute-intensive (LLM inference, rendering)
     if (load > 80.0 && temp > 65.0 && power > 50.0)
         return "compute";

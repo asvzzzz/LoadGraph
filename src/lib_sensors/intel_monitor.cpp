@@ -579,8 +579,10 @@ void IntelMonitor::CollectIgcl(std::vector<GpuMetrics>& out)
         // Utilization: the busiest engine group. ctl_engine_stats_t reports
         // activeTime and timestamp in microseconds, so the delta ratio is the
         // percentage directly. GT/RENDER/MEDIA cover overlapping hardware, so
-        // the maximum is taken - the sum could exceed 100%.
-        double load = 0.0;
+        // the maximum is taken - the sum could exceed 100%. -1 (N/A) when no
+        // engine gave two usable samples, so the viewers do not show an
+        // unmeasured 0%.
+        double load = -1.0;
         for (EngineCounter& e : a.engines)
         {
             ctl_engine_stats_t st{};
@@ -823,11 +825,15 @@ void IntelMonitor::AbiSelfCheck()
 // driver PMU (perf_event). Nothing here needs a vendor library.
 // ============================================================================
 
+#include "drm_min.h"    // hand-written DRM uapi for the VRAM query
+
 #include <dirent.h>
 #include <unistd.h>
 #include <climits>
 #include <cerrno>
+#include <fcntl.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <linux/perf_event.h>
 
@@ -1141,6 +1147,188 @@ void LogSysfsAttrs(const char* label, const std::string& where,
     }
 }
 
+/// Bit range of one PMU format attribute: the file format/<name> contains
+/// "config:60-63" (a single bit is written as "config:5"). The encoding of the
+/// engine events is read from these files instead of being hardcoded, so a
+/// kernel that moves the bit fields is still parsed correctly.
+bool ReadPmuFormatRange(const std::string& formatDir, const std::string& name,
+                        uint32_t& lsb, uint32_t& msb)
+{
+    std::string s;
+    if (!ReadSysfsStr(formatDir + "/" + name, s))
+        return false;
+
+    const size_t colon = s.find(':');
+    if (colon == std::string::npos || colon + 1 >= s.size())
+        return false;
+
+    errno = 0;
+    char* end = nullptr;
+    unsigned long lo = strtoul(s.c_str() + colon + 1, &end, 10);
+    if (errno != 0 || end == s.c_str() + colon + 1 || lo > 63)
+        return false;
+
+    unsigned long hi = lo;
+    if (end && *end == '-')
+    {
+        char* end2 = nullptr;
+        errno = 0;
+        hi = strtoul(end + 1, &end2, 10);
+        if (errno != 0 || end2 == end + 1 || hi < lo || hi > 63)
+            return false;
+    }
+
+    lsb = static_cast<uint32_t>(lo);
+    msb = static_cast<uint32_t>(hi);
+    return true;
+}
+
+/// Opens one counter of a PMU type. pid -1 with the current CPU means
+/// system-wide counting, the only mode a GPU PMU offers; it needs CAP_PERFMON
+/// (or perf_event_paranoid set to 0), which a normal desktop session lacks.
+/// Returns the counter descriptor, or -(errno) when the kernel refused the
+/// event: the caller has to tell a permission denial (retrying the other events
+/// is pointless) from a rejected event encoding (try the next one).
+int OpenPmuCounter(uint32_t pmuType, uint64_t config)
+{
+    struct perf_event_attr attr;
+    memset(&attr, 0, sizeof(attr));
+    attr.type   = pmuType;
+    attr.size   = sizeof(attr);
+    attr.config = config;
+    // Time enabled is read along with the value: the i915 counters are
+    // nanoseconds and the window they cover has to come from the same read.
+    attr.read_format = PERF_FORMAT_TOTAL_TIME_ENABLED;
+    attr.disabled    = 1;
+
+    int cpu = sched_getcpu();
+    if (cpu < 0)
+        cpu = 0;
+
+    const long fd = syscall(__NR_perf_event_open, &attr, -1, cpu, -1, 0);
+    if (fd < 0)
+        return -errno;
+
+    ioctl(fd, PERF_EVENT_IOC_ENABLE, 0);
+    return static_cast<int>(fd);
+}
+
+/// Utilization as the ratio of two counter deltas, clamped to [0, 100]. Returns
+/// -1 when the window is empty or a counter went backwards: the drivers restart
+/// their counters on a GPU reset or a driver reload, and a nonsense delta must
+/// not become a 0% or a 4000% reading.
+double PercentFromDeltas(uint64_t prevActive, uint64_t active,
+                         uint64_t prevWindow, uint64_t window)
+{
+    if (window <= prevWindow || active < prevActive)
+        return -1.0;
+
+    const double pct = static_cast<double>(active - prevActive) * 100.0 /
+                       static_cast<double>(window - prevWindow);
+    if (!(pct >= 0.0))
+        return -1.0;
+    return (pct > 100.0) ? 100.0 : pct;
+}
+
+/// Reads a value out of a kernel reply buffer with a bounds check. The reply is
+/// produced by a driver, so neither its item count nor its size is trusted.
+template <typename T>
+bool ReadFromBlob(const std::vector<uint8_t>& blob, size_t offset, T& out)
+{
+    if (offset + sizeof(T) > blob.size())
+        return false;
+    memcpy(&out, blob.data() + offset, sizeof(T));
+    return true;
+}
+
+/// Sums the device-local memory regions of an i915 MEMORY_REGIONS reply.
+/// probed_size/unallocated_size are (uint64_t)-1 when the driver does not know
+/// them, which is reported as "unknown" and not as zero.
+void ParseI915Regions(const std::vector<uint8_t>& blob, uint64_t& total,
+                      uint64_t& used, bool& usedValid, unsigned& regions)
+{
+    total = 0;
+    used  = 0;
+    usedValid = false;
+    regions   = 0;
+
+    if (blob.size() < sizeof(LgI915QueryMemoryRegions))
+        return;
+
+    uint32_t numRegions = 0;
+    if (!ReadFromBlob(blob, 0, numRegions))
+        return;
+
+    const size_t header = sizeof(LgI915QueryMemoryRegions);
+    const size_t stride = sizeof(LgI915MemoryRegionInfo);
+    if (numRegions > static_cast<uint32_t>((blob.size() - header) / stride))
+        return;
+
+    for (uint32_t i = 0; i < numRegions; ++i)
+    {
+        LgI915MemoryRegionInfo info{};
+        if (!ReadFromBlob(blob, header + static_cast<size_t>(i) * stride, info))
+            break;
+
+        ++regions;
+        if (info.region.memoryClass != LG_I915_MEMORY_CLASS_DEVICE)
+            continue;
+
+        if (info.probedSize == UINT64_MAX)
+            continue;
+        total += info.probedSize;
+
+        if (info.unallocatedSize != UINT64_MAX && info.unallocatedSize <= info.probedSize)
+        {
+            used += info.probedSize - info.unallocatedSize;
+            usedValid = true;
+        }
+    }
+}
+
+/// Sums the VRAM regions of an xe MEM_REGIONS reply. The kernel documents the
+/// "used" field as only reliable for a client with CAP_PERFMON or
+/// CAP_SYS_ADMIN - without the capability it reads as zero - so a zero is
+/// treated as "usage unknown" instead of as an empty card.
+void ParseXeRegions(const std::vector<uint8_t>& blob, uint64_t& total,
+                    uint64_t& used, bool& usedValid, unsigned& regions)
+{
+    total = 0;
+    used  = 0;
+    usedValid = false;
+    regions   = 0;
+
+    if (blob.size() < sizeof(LgXeQueryMemRegions))
+        return;
+
+    uint32_t numRegions = 0;
+    if (!ReadFromBlob(blob, 0, numRegions))
+        return;
+
+    const size_t header = sizeof(LgXeQueryMemRegions);
+    const size_t stride = sizeof(LgXeMemRegion);
+    if (numRegions > static_cast<uint32_t>((blob.size() - header) / stride))
+        return;
+
+    for (uint32_t i = 0; i < numRegions; ++i)
+    {
+        LgXeMemRegion region{};
+        if (!ReadFromBlob(blob, header + static_cast<size_t>(i) * stride, region))
+            break;
+
+        ++regions;
+        if (region.memClass != LG_XE_MEM_REGION_CLASS_VRAM)
+            continue;
+
+        total += region.totalSize;
+        if (region.used > 0)
+        {
+            used += region.used;
+            usedValid = true;
+        }
+    }
+}
+
 } // namespace
 
 bool IntelMonitor::LoadSysfs()
@@ -1234,17 +1422,15 @@ void IntelMonitor::OpenPmuCounters(Card& card)
 {
     card.pmuTried = true;
 
-    // The event names of the i915 PMU are "<engine>-busy" and the matching
-    // "<engine>-busy.unit" file says the unit is ns (drivers/gpu/drm/i915/
-    // i915_pmu.c), so busy/enabled time is a real percentage. The xe PMU
-    // counts engine activity in GT reference ticks, not in nanoseconds
-    // (drivers/gpu/drm/xe/xe_pmu.c), and converting needs the reference clock;
-    // until that is done the utilization of xe cards stays unreported instead
-    // of showing a wrong number.
-    if (card.driver != "i915")
+    // The i915 PMU publishes "<engine>-busy" counters whose unit is nanoseconds
+    // (drivers/gpu/drm/i915/i915_pmu.c), the xe PMU publishes engine activity in
+    // reference-clock ticks (drivers/gpu/drm/xe/xe_pmu.c). Both end up as a
+    // ratio of two counters of the same clock, so neither needs a vendor
+    // library; any other driver has no PMU to read and stays unreported.
+    if (card.driver != "i915" && card.driver != "xe")
     {
-        LOGI("Intel: GPU utilization from the PMU is implemented for i915 only "
-             "(driver=%s) - the utilization of this card is not reported.",
+        LOGI("Intel: GPU utilization needs the i915 or the xe PMU (driver=%s) - "
+             "the utilization of this card is not reported.",
              card.driver.empty() ? "none" : card.driver.c_str());
         return;
     }
@@ -1254,7 +1440,7 @@ void IntelMonitor::OpenPmuCounters(Card& card)
         return;
     }
 
-    std::string pmuName = "i915_" + card.bdf;
+    std::string pmuName = card.driver + "_" + card.bdf;
     for (char& ch : pmuName)
     {
         if (ch == ':')
@@ -1262,77 +1448,158 @@ void IntelMonitor::OpenPmuCounters(Card& card)
     }
     const std::string pmuDir = m_sysRoot + "/bus/event_source/devices/" + pmuName;
 
-    long long pmuType = 0;
-    if (!ReadSysfsLL(pmuDir + "/type", pmuType) || pmuType <= 0)
+    long long pmuTypeValue = 0;
+    if (!ReadSysfsLL(pmuDir + "/type", pmuTypeValue) || pmuTypeValue <= 0)
     {
-        LOGI("Intel: no i915 PMU (%s) in /sys/bus/event_source/devices - GPU "
-             "utilization is not reported.", pmuName.c_str());
+        LOGI("Intel: no %s PMU (%s) in /sys/bus/event_source/devices - GPU "
+             "utilization is not reported.", card.driver.c_str(), pmuName.c_str());
         return;
     }
+    const uint32_t pmuType = static_cast<uint32_t>(pmuTypeValue);
 
-    bool permissionReported = false;
-    for (const std::string& event : ListDirEntries(pmuDir + "/events"))
+    // A kernel that refuses the counters does so for every event, so the first
+    // permission error ends the probe and is the one error reported.
+    bool permissionDenied = false;
+    int  permissionErrno  = 0;
+
+    if (card.driver == "i915")
     {
-        // Engine busy events only, the ".unit" descriptors are skipped.
-        if (event.size() < 5 || event.compare(event.size() - 5, 5, "-busy") != 0)
-            continue;
-        if (card.pmu.size() >= 8)
-            break;
-
-        // Unit check, best effort: kernels without the .unit descriptor still
-        // count nanoseconds, so only an explicit other unit rejects the event.
-        std::string unit;
-        if (ReadSysfsStr(pmuDir + "/events/" + event + ".unit", unit) && unit != "ns")
-            continue;
-
-        uint64_t config = 0;
-        if (!ReadEventConfig(pmuDir + "/events/" + event, config))
-            continue;
-
-        struct perf_event_attr attr;
-        memset(&attr, 0, sizeof(attr));
-        attr.type        = static_cast<uint32_t>(pmuType);
-        attr.size        = sizeof(attr);
-        attr.config      = config;
-        // Time enabled is needed to normalize the counter: the PMU is not
-        // running while the process is not scheduled.
-        attr.read_format = PERF_FORMAT_TOTAL_TIME_ENABLED;
-        attr.disabled    = 1;
-
-        // pid -1 with the current CPU: system-wide counting, which is the only
-        // mode a GPU PMU offers. It needs CAP_PERFMON or perf_event_paranoid
-        // set to 0, a normal desktop session is usually denied.
-        const long fd = syscall(__NR_perf_event_open, &attr, -1,
-                                sched_getcpu(), -1, 0);
-        if (fd < 0)
+        for (const std::string& event : ListDirEntries(pmuDir + "/events"))
         {
-            if (!permissionReported)
+            // Engine busy events only, the ".unit" descriptors are skipped.
+            if (event.size() < 5 || event.compare(event.size() - 5, 5, "-busy") != 0)
+                continue;
+            if (card.pmu.size() >= 16)
+                break;
+
+            // Unit check, best effort: kernels without the .unit descriptor still
+            // count nanoseconds, so only an explicit other unit rejects the event.
+            std::string unit;
+            if (ReadSysfsStr(pmuDir + "/events/" + event + ".unit", unit) && unit != "ns")
+                continue;
+
+            uint64_t config = 0;
+            if (!ReadEventConfig(pmuDir + "/events/" + event, config))
+                continue;
+
+            const int fd = OpenPmuCounter(pmuType, config);
+            if (fd < 0)
             {
-                permissionReported = true;
-                LOGI("Intel: perf_event_open for the i915 PMU failed (errno=%d). "
-                     "GPU utilization needs CAP_PERFMON, e.g. "
-                     "\"sudo setcap cap_perfmon=ep <loadgraph binary>\"; until then "
-                     "the utilization stays unreported.", errno);
+                if (fd == -EACCES || fd == -EPERM)
+                {
+                    permissionDenied = true;
+                    permissionErrno  = -fd;
+                    break;
+                }
+                continue;
             }
+
+            PmuCounter counter;
+            counter.fd = fd;
+            card.pmu.push_back(counter);
+        }
+    }
+    else
+    {
+        // xe: active ticks and total ticks of one engine are counted against the
+        // same GT reference clock, so their delta ratio is the utilization of
+        // that engine and the clock frequency never enters the calculation.
+        //
+        // The sysfs event files carry only the event id ("event=0x02"): the gt,
+        // engine_class and engine_instance bits of the perf config have to be
+        // filled in by the client. Their positions are read from the format/
+        // directory of the PMU, and which engines exist is probed - the driver
+        // rejects an unknown engine in its event_init callback, so a successful
+        // perf_event_open is the available evidence that the engine is real.
+        uint32_t classLsb = 0, classMsb = 0;
+        uint32_t instLsb  = 0, instMsb  = 0;
+        if (!ReadPmuFormatRange(pmuDir + "/format", "engine_class", classLsb, classMsb) ||
+            !ReadPmuFormatRange(pmuDir + "/format", "engine_instance", instLsb, instMsb))
+        {
+            LOGI("Intel: the xe PMU %s has no engine_class/engine_instance format "
+                 "description - GPU utilization is not reported.", pmuName.c_str());
             return;
         }
 
-        const int counterFd = static_cast<int>(fd);
-        ioctl(counterFd, PERF_EVENT_IOC_ENABLE, 0);
+        uint64_t activeId = 0;
+        uint64_t totalId  = 0;
+        if (!ReadEventConfig(pmuDir + "/events/engine-active-ticks", activeId) ||
+            !ReadEventConfig(pmuDir + "/events/engine-total-ticks", totalId))
+        {
+            LOGI("Intel: the xe PMU %s has no engine-active-ticks and "
+                 "engine-total-ticks events (the kernel exposes them only when the "
+                 "GuC reports engine activity) - GPU utilization is not reported.",
+                 pmuName.c_str());
+            return;
+        }
 
-        PmuCounter counter;
-        counter.fd = counterFd;
-        card.pmu.push_back(counter);
+        // Engine classes of the driver (other, copy, video decode, video
+        // enhance, compute, 3D) and up to 8 instances each, always on GT 0: a
+        // discrete Arc has a single GT, and a client that guesses a GT that does
+        // not exist simply gets its event rejected.
+        for (uint32_t engineClass = 0;
+             engineClass <= 5 && card.pmu.size() < 16 && !permissionDenied;
+             ++engineClass)
+        {
+            for (uint32_t instance = 0;
+                 instance < 8 && card.pmu.size() < 16 && !permissionDenied;
+                 ++instance)
+            {
+                const uint64_t bits =
+                    (static_cast<uint64_t>(engineClass) << classLsb) |
+                    (static_cast<uint64_t>(instance) << instLsb);
+
+                const int activeFd = OpenPmuCounter(pmuType, activeId | bits);
+                if (activeFd < 0)
+                {
+                    if (activeFd == -EACCES || activeFd == -EPERM)
+                    {
+                        permissionDenied = true;
+                        permissionErrno  = -activeFd;
+                        break;
+                    }
+                    continue;
+                }
+
+                const int totalFd = OpenPmuCounter(pmuType, totalId | bits);
+                if (totalFd < 0)
+                {
+                    close(activeFd);
+                    if (totalFd == -EACCES || totalFd == -EPERM)
+                    {
+                        permissionDenied = true;
+                        permissionErrno  = -totalFd;
+                        break;
+                    }
+                    continue;
+                }
+
+                PmuCounter counter;
+                counter.fd      = activeFd;
+                counter.fdTotal = totalFd;
+                card.pmu.push_back(counter);
+            }
+        }
     }
 
     if (card.pmu.empty())
     {
-        LOGI("Intel: the i915 PMU of %s exposes no engine busy events - GPU "
-             "utilization is not reported.", card.bdf.c_str());
+        if (permissionDenied)
+        {
+            LOGI("Intel: perf_event_open for the %s PMU failed (errno=%d). GPU "
+                 "utilization needs CAP_PERFMON, e.g. \"sudo setcap "
+                 "cap_perfmon=ep <loadgraph binary>\"; until then the utilization "
+                 "stays unreported.", card.driver.c_str(), permissionErrno);
+        }
+        else
+        {
+            LOGI("Intel: the %s PMU of %s exposes no usable engine counters - GPU "
+                 "utilization is not reported.", card.driver.c_str(), card.bdf.c_str());
+        }
         return;
     }
-    LOGI("Intel: i915 PMU opened, %zu engine counters for %s.",
-         card.pmu.size(), card.bdf.c_str());
+    LOGI("Intel: %s PMU opened, %zu engine counters for %s.",
+         card.driver.c_str(), card.pmu.size(), card.bdf.c_str());
 }
 
 void IntelMonitor::ClosePmuCounters(Card& card)
@@ -1341,9 +1608,215 @@ void IntelMonitor::ClosePmuCounters(Card& card)
     {
         if (p.fd >= 0)
             close(p.fd);
-        p.fd = -1;
+        if (p.fdTotal >= 0)
+            close(p.fdTotal);
+        p.fd      = -1;
+        p.fdTotal = -1;
     }
     card.pmu.clear();
+}
+
+std::string IntelMonitor::FindRenderNode(const Card& card) const
+{
+    // udev keeps a stable name per PCI function: /dev/dri/by-path/
+    // pci-0000:03:00.0-render. Checked first because it needs no matching.
+    if (!card.bdf.empty())
+    {
+        const std::string byPath = m_driRoot + "/by-path/pci-" + card.bdf + "-render";
+        if (access(byPath.c_str(), R_OK) == 0)
+            return byPath;
+    }
+
+    // Otherwise the renderD node of this card is the one whose sysfs device is
+    // the same PCI function as the card's: /sys/class/drm/renderDN/device
+    // resolves to the same directory as /sys/class/drm/cardN/device.
+    const std::string devReal = RealPath(card.devPath);
+    if (devReal.empty())
+        return "";
+
+    for (const std::string& entry : ListDirEntries(m_sysRoot + "/class/drm"))
+    {
+        if (entry.compare(0, 7, "renderD") != 0)
+            continue;
+        if (RealPath(m_sysRoot + "/class/drm/" + entry + "/device") == devReal)
+            return m_driRoot + "/" + entry;
+    }
+    return "";
+}
+
+bool IntelMonitor::OpenDrm(Card& card)
+{
+    if (card.drmFd >= 0)
+        return true;
+
+    if (card.renderNode.empty())
+        card.renderNode = FindRenderNode(card);
+    if (card.renderNode.empty())
+        return false;
+
+    // The memory query is a read-only operation, but some drivers reject the
+    // ioctl for a read-only client, so O_RDWR is tried first and the plain read
+    // mode is the fallback.
+    int fd = open(card.renderNode.c_str(), O_RDWR | O_CLOEXEC);
+    if (fd < 0 && errno == EACCES)
+        fd = open(card.renderNode.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+    {
+        LOGI("Intel: cannot open %s (errno=%d). The VRAM of this card is not "
+             "reported; the node belongs to the \"render\" group or to the "
+             "session that owns the GPU.", card.renderNode.c_str(), errno);
+        return false;
+    }
+
+    card.drmFd = fd;
+    return true;
+}
+
+void IntelMonitor::QueryVram(Card& card, GpuMetrics& gm)
+{
+    // Neither i915 nor xe publishes memory sizes in sysfs; the driver query is
+    // the only interface that has them. Cards without device-local memory
+    // (integrated GPUs) report no device region, which leaves the total at 0
+    // and the VRAM panels hidden - system RAM is not VRAM and would be a wrong
+    // number to show there.
+    if (card.driver != "i915" && card.driver != "xe")
+        return;
+
+    if (!OpenDrm(card))
+    {
+        if (!card.vramTried)
+        {
+            card.vramTried = true;
+            LOGI("Intel: no DRM render node found for %s - the VRAM of this card "
+                 "is not reported.", card.cardPath.c_str());
+        }
+        return;
+    }
+
+    uint64_t total     = 0;
+    uint64_t used      = 0;
+    bool     usedValid = false;
+    unsigned regions   = 0;
+    bool     queryOk   = false;
+    int      failErrno = 0;
+    const char* failWhat = "query";
+
+    if (card.driver == "i915")
+    {
+        // Two passes: the first call with length 0 asks how big the answer is,
+        // the second one receives it (documented in i915_drm.h).
+        LgI915QueryItem item{};
+        item.queryId = LG_DRM_I915_QUERY_MEMORY_REGIONS;
+        item.length  = 0;
+        item.flags   = 0;
+        item.dataPtr = 0;
+
+        LgI915Query query{};
+        query.numItems = 1;
+        query.flags    = 0;
+        query.itemsPtr = reinterpret_cast<uintptr_t>(&item);
+
+        if (ioctl(card.drmFd, LG_IOCTL_I915_QUERY, &query) != 0)
+        {
+            failErrno = errno;
+        }
+        else if (item.length <= 0)
+        {
+            // A negative length is the kernel's per-item error, zero would mean
+            // a driver that knows the query but has no regions at all.
+            failErrno = EOPNOTSUPP;
+        }
+        else
+        {
+            std::vector<uint8_t> blob(static_cast<size_t>(item.length));
+            item.dataPtr = reinterpret_cast<uintptr_t>(blob.data());
+            if (ioctl(card.drmFd, LG_IOCTL_I915_QUERY, &query) != 0)
+                failErrno = errno;
+            else if (item.length < 0 || static_cast<size_t>(item.length) > blob.size())
+                failErrno = EIO;
+            else
+            {
+                ParseI915Regions(blob, total, used, usedValid, regions);
+                queryOk = true;
+            }
+        }
+    }
+    else
+    {
+        // The xe device query answers the same way: size 0 on the first call
+        // returns the buffer size, the second call fills it.
+        LgXeDeviceQuery query{};
+        query.extensions = 0;
+        query.query      = LG_XE_QUERY_MEM_REGIONS;
+        query.size       = 0;
+        query.data       = 0;
+
+        if (ioctl(card.drmFd, LG_IOCTL_XE_DEVICE_QUERY, &query) != 0)
+        {
+            failErrno = errno;
+        }
+        else if (query.size < sizeof(LgXeQueryMemRegions) || query.size > 4096)
+        {
+            failWhat  = "reply size";
+            failErrno = EIO;
+        }
+        else
+        {
+            std::vector<uint8_t> blob(static_cast<size_t>(query.size));
+            query.data = reinterpret_cast<uintptr_t>(blob.data());
+            if (ioctl(card.drmFd, LG_IOCTL_XE_DEVICE_QUERY, &query) != 0)
+                failErrno = errno;
+            else if (query.size < sizeof(LgXeQueryMemRegions) ||
+                     query.size > blob.size())
+                failErrno = EIO;
+            else
+            {
+                ParseXeRegions(blob, total, used, usedValid, regions);
+                queryOk = true;
+            }
+        }
+    }
+
+    if (!queryOk)
+    {
+        // The node is closed so a driver reload or a device reset is picked up
+        // on the next poll; the reason is logged once per card, a permanent
+        // failure must not add a line every second.
+        close(card.drmFd);
+        card.drmFd = -1;
+        card.vramQueryOk = false;
+        if (!card.vramTried)
+        {
+            card.vramTried = true;
+            LOGI("Intel: the %s memory region query failed on %s (%s, errno=%d) - "
+                 "the VRAM of this card is not reported.",
+                 card.driver.c_str(), card.renderNode.c_str(), failWhat, failErrno);
+        }
+        return;
+    }
+
+    card.vramTried      = true;
+    gm.vramTotalBytes   = total;
+    if (usedValid)
+    {
+        gm.vramUsedBytes = used;
+        if (total > 0 && used <= total)
+            gm.vramLoadPercent = static_cast<double>(used) * 100.0 /
+                                 static_cast<double>(total);
+    }
+
+    if (!card.vramQueryOk)
+    {
+        // The first answer of the query is worth one line: what the driver
+        // reported, and whether the usage number is a real one or zero because
+        // the kernel only accounts VRAM usage for a CAP_PERFMON client.
+        card.vramQueryOk = true;
+        LOGI("DIAG Intel: %s memory regions=%u vramTotal=%llu vramUsed=%llu "
+             "usedReported=%d",
+             card.driver.c_str(), regions,
+             static_cast<unsigned long long>(total),
+             static_cast<unsigned long long>(used), usedValid ? 1 : 0);
+    }
 }
 
 void IntelMonitor::DumpEnvironment(const Card& card)
@@ -1368,6 +1841,16 @@ void IntelMonitor::DumpEnvironment(const Card& card)
 
     // DRM card attributes (gt_cur_freq_mhz and the rest of the gt_* set).
     LogSysfsAttrs("Intel diag card", card.cardPath, DumpSysfsAttrs(card.cardPath, 48, "gt_"));
+
+    // The DRM node the memory query talks to and how the query ended: the query
+    // needs a device node, so a missing or unreadable one is the reason the
+    // VRAM stays hidden.
+    const char* queryState = !card.vramTried ? "not attempted"
+                           : (card.vramQueryOk ? "ok" : "failed");
+    LOGI("Intel diag vram: node=%s driver=%s query=%s",
+         card.renderNode.empty() ? "not found" : card.renderNode.c_str(),
+         card.driver.empty() ? "none" : card.driver.c_str(),
+         queryState);
 
     // The PMU directory the utilization path needs: its type number, how many
     // counters we managed to open, and the event names with their encoding.
@@ -1399,6 +1882,13 @@ void IntelMonitor::DumpEnvironment(const Card& card)
     }
     LogSysfsAttrs("Intel diag pmu events", pmuDir + "/events",
                   DumpSysfsAttrs(pmuDir + "/events", 32));
+
+    // The bit fields of the PMU events. The xe engine events only carry the
+    // event id in their description file, the gt, engine_class and
+    // engine_instance bits are filled in by the client from these files, so a
+    // report has to show them.
+    LogSysfsAttrs("Intel diag pmu format", pmuDir + "/format",
+                  DumpSysfsAttrs(pmuDir + "/format", 16));
 }
 
 void IntelMonitor::CollectSysfs(std::vector<GpuMetrics>& out)
@@ -1408,21 +1898,17 @@ void IntelMonitor::CollectSysfs(std::vector<GpuMetrics>& out)
         if (!c.pmuTried)
             OpenPmuCounters(c);
 
-        // One-time report of what this kernel really offers: written after the
-        // PMU probe so that the dump also shows whether the counters came up.
-        if (!c.diagDumped)
-        {
-            c.diagDumped = true;
-            DumpEnvironment(c);
-        }
-
         GpuMetrics gm{};
         gm.name = c.name;
 
-        // Utilization: the busiest engine. Both counters of the read are in
-        // nanoseconds, the maximum is taken because the engines work in
-        // parallel and a sum could exceed 100%.
-        double load = 0.0;
+        // Utilization: the busiest engine. The i915 counter pair is busy time
+        // over the enabled window, both in nanoseconds; the xe pair is active
+        // ticks over total ticks of one engine, both on the same reference
+        // clock. Either way a ratio of two counters of the same clock is a real
+        // percentage. The maximum is taken because the engines work in
+        // parallel and a sum could exceed 100%. -1 when nothing was measured:
+        // the viewers then show N/A instead of an invented 0%.
+        double load = -1.0;
         for (PmuCounter& p : c.pmu)
         {
             struct Sample
@@ -1433,17 +1919,31 @@ void IntelMonitor::CollectSysfs(std::vector<GpuMetrics>& out)
             const ssize_t got = read(p.fd, &sample, sizeof(sample));
             if (got != static_cast<ssize_t>(sizeof(sample)))
                 continue;
-            if (p.hasPrev && sample.timeEnabled > p.prevEnabled &&
-                sample.value >= p.prevValue)
+
+            // Window of the measurement: the running time of the counter for
+            // i915, the total-ticks counter of the same engine for xe.
+            uint64_t window      = sample.timeEnabled;
+            uint64_t prevWindow  = p.prevEnabled;
+            if (p.fdTotal >= 0)
             {
-                const double pct =
-                    static_cast<double>(sample.value - p.prevValue) * 100.0 /
-                    static_cast<double>(sample.timeEnabled - p.prevEnabled);
+                struct Sample totalSample{};
+                if (read(p.fdTotal, &totalSample, sizeof(totalSample)) !=
+                    static_cast<ssize_t>(sizeof(totalSample)))
+                    continue;
+                window     = totalSample.value;
+                prevWindow = p.prevTotal;
+            }
+
+            if (p.hasPrev)
+            {
+                const double pct = PercentFromDeltas(p.prevValue, sample.value,
+                                                     prevWindow, window);
                 if (pct > load)
-                    load = (pct > 100.0) ? 100.0 : pct;
+                    load = pct;
             }
             p.prevValue   = sample.value;
             p.prevEnabled = sample.timeEnabled;
+            p.prevTotal   = window;
             p.hasPrev     = true;
         }
         gm.loadPercent = load;
@@ -1493,12 +1993,17 @@ void IntelMonitor::CollectSysfs(std::vector<GpuMetrics>& out)
         if (ReadSysfsLL(c.cardPath + "/gt_cur_freq_mhz", mhz) && mhz > 0)
             gm.gpuFreqMhz = static_cast<double>(mhz);
 
-        // VRAM: neither i915 nor xe publishes the memory size or usage in
-        // sysfs, that needs a DRM query ioctl. It is left unreported rather
-        // than estimated from a table, so the VRAM panel is hidden for these
-        // cards (the UI omits it when the total is 0).
-        gm.vramTotalBytes = 0;
-        gm.vramUsedBytes  = 0;
+        // VRAM total and usage from the driver query ioctl, see QueryVram.
+        QueryVram(c, gm);
+
+        // One-time report of what this kernel really offers, written at the end
+        // of the first cycle so that it also shows the counters that were opened,
+        // the render node the memory query used and the values it parsed.
+        if (!c.diagDumped)
+        {
+            c.diagDumped = true;
+            DumpEnvironment(c);
+        }
 
         out.push_back(gm);
     }
@@ -1506,11 +2011,13 @@ void IntelMonitor::CollectSysfs(std::vector<GpuMetrics>& out)
 
 #endif // PLATFORM_WINDOWS
 
-IntelMonitor::IntelMonitor(const char* sysRoot)
+IntelMonitor::IntelMonitor(const char* sysRoot, const char* driRoot)
 {
 #ifdef PLATFORM_WINDOWS
-    // The Windows source is IGCL plus DXGI; the sysfs root is not used there.
+    // The Windows source is IGCL plus DXGI; neither sysfs nor the DRM nodes are
+    // used there.
     (void)sysRoot;
+    (void)driRoot;
     if (LoadIgcl())
         m_available = InitAdapters();
     if (!m_available)
@@ -1520,6 +2027,7 @@ IntelMonitor::IntelMonitor(const char* sysRoot)
     }
 #else
     m_sysRoot = (sysRoot && *sysRoot) ? sysRoot : "/sys";
+    m_driRoot = (driRoot && *driRoot) ? driRoot : "/dev/dri";
     m_available = LoadSysfs();
 #endif
 }
@@ -1531,7 +2039,14 @@ IntelMonitor::~IntelMonitor()
     m_adapters.clear();
 #else
     for (Card& c : m_cards)
+    {
         ClosePmuCounters(c);
+        if (c.drmFd >= 0)
+        {
+            close(c.drmFd);
+            c.drmFd = -1;
+        }
+    }
     m_cards.clear();
 #endif
 }
