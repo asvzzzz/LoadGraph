@@ -44,7 +44,12 @@ struct IDXGIFactory1;
 class IntelMonitor
 {
 public:
-    IntelMonitor();
+    /// sysRoot is the mount point of sysfs, "/sys" in a normal run. It is a
+    /// parameter only because Intel GPU support is developed without Intel
+    /// hardware available: a unit harness points it at a fabricated sysfs tree
+    /// to exercise the scanning, parsing and diagnostic code. Nothing reads it
+    /// from the environment, and the Windows path ignores it.
+    explicit IntelMonitor(const char* sysRoot = "/sys");
     ~IntelMonitor();
 
     /// Metrics of every Intel GPU found. Empty when there is no Intel GPU or
@@ -191,6 +196,8 @@ private:
         std::string devPath;    // /sys/class/drm/cardN/device
         std::string bdf;        // PCI address, 0000:03:00.0
         std::string driver;     // i915 / xe
+        std::string vendorId;   // "0x8086"
+        std::string deviceId;   // "0x56a0" (DG2 / Arc A series)
         std::vector<std::string> hwmonDirs;
         // Energy counter bookkeeping: the Intel hwmon interface has no
         // instantaneous power file, watts are d(energy)/d(time).
@@ -199,6 +206,8 @@ private:
         uint64_t prevEnergyUs  = 0;   // monotonic clock, microseconds
         // The PMU probe is done once; a permission denial is not retried.
         bool     pmuTried = false;
+        // One-shot "Intel diag:" dump of what this kernel actually exposes.
+        bool     diagDumped = false;
         std::vector<PmuCounter> pmu;
     };
 
@@ -208,7 +217,15 @@ private:
     /// when it is denied the utilization stays unreported and the log says why.
     void OpenPmuCounters(Card& card);
     void ClosePmuCounters(Card& card);
+    /// One-shot dump of what this kernel really offers for one card: driver
+    /// name and PCI ids, every hwmon attribute with its value, the DRM card
+    /// attributes, and the PMU event names with their encoding. Intel GPU
+    /// support is written without Intel hardware, so the first run on the real
+    /// card has to report everything the code then parses.
+    void DumpEnvironment(const Card& card);
 
+    /// sysfs mount point (see the constructor comment).
+    std::string m_sysRoot;
     std::vector<Card> m_cards;
 #endif
 

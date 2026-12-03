@@ -922,10 +922,11 @@ uint64_t MonotonicUs()
 }
 
 /// hwmon directories of this DRM card. Primary route:
-/// /sys/class/drm/cardN/device/hwmon/hwmonX. Fallback route: walk
-/// /sys/class/hwmon and keep the sensors whose canonical path lies inside the
+/// /sys/class/drm/cardN/device/hwmon/hwmonX. Fallback route: walk the hwmon
+/// class directory and keep the sensors whose canonical path lies inside the
 /// card directory (the same two-step search the AMD path uses).
-std::vector<std::string> FindHwmonDirs(const std::string& devPath)
+std::vector<std::string> FindHwmonDirs(const std::string& devPath,
+                                       const std::string& hwmonClassRoot)
 {
     std::vector<std::string> dirs;
 
@@ -942,7 +943,7 @@ std::vector<std::string> FindHwmonDirs(const std::string& devPath)
     if (devReal.empty())
         return dirs;
 
-    const std::string hwmonRoot = "/sys/class/hwmon";
+    const std::string hwmonRoot = hwmonClassRoot;
     for (const std::string& entry : ListDirEntries(hwmonRoot))
     {
         const std::string hdir = hwmonRoot + "/" + entry;
@@ -1082,11 +1083,69 @@ bool ReadEventConfig(const std::string& path, uint64_t& config)
     return true;
 }
 
+/// Reads the entries of a sysfs directory into "name=value" strings ("=?" for
+/// entries that are not readable text, e.g. subdirectories). Optionally only
+/// names starting with a prefix, and always bounded: a diagnostic dump must
+/// not flood the log on a driver with a long attribute list.
+std::vector<std::string> DumpSysfsAttrs(const std::string& dir, size_t maxAttrs,
+                                        const char* prefix = nullptr)
+{
+    std::vector<std::string> out;
+    for (const std::string& name : ListDirEntries(dir))
+    {
+        if (prefix && name.compare(0, std::strlen(prefix), prefix) != 0)
+            continue;
+        if (out.size() >= maxAttrs)
+        {
+            out.push_back("...");
+            break;
+        }
+        std::string value;
+        if (ReadSysfsStr(dir + "/" + name, value))
+            out.push_back(name + "=" + value);
+        else
+        {
+            // Not readable as text: most often a subdirectory (port connectors
+            // under the card, hwmon under the device, driver under the device).
+            struct stat st;
+            const std::string full = dir + "/" + name;
+            if (stat(full.c_str(), &st) == 0 && S_ISDIR(st.st_mode))
+                out.push_back(name + "=<dir>");
+            else
+                out.push_back(name + "=?");
+        }
+    }
+    return out;
+}
+
+/// Writes a labelled list of attributes, six per log line.
+void LogSysfsAttrs(const char* label, const std::string& where,
+                   const std::vector<std::string>& attrs)
+{
+    if (attrs.empty())
+    {
+        LOGI("%s: %s: (none)", label, where.c_str());
+        return;
+    }
+    std::string line;
+    for (size_t i = 0; i < attrs.size(); ++i)
+    {
+        if (!line.empty())
+            line += ' ';
+        line += attrs[i];
+        if ((i % 6) == 5 || i + 1 == attrs.size())
+        {
+            LOGI("%s: %s: %s", label, where.c_str(), line.c_str());
+            line.clear();
+        }
+    }
+}
+
 } // namespace
 
 bool IntelMonitor::LoadSysfs()
 {
-    const std::string drmRoot = "/sys/class/drm";
+    const std::string drmRoot = m_sysRoot + "/class/drm";
     for (const std::string& entry : ListDirEntries(drmRoot))
     {
         // Only cardN entries are cards; cardN-OutputN connectors are skipped.
@@ -1138,6 +1197,8 @@ bool IntelMonitor::LoadSysfs()
 
         std::string devId;
         ReadSysfsStr(devPath + "/device", devId);
+        c.vendorId = vendor;
+        c.deviceId = devId;
         const std::string friendly = AmdMonitor::ResolvePciName("0x8086", devId);
         if (!friendly.empty())
             c.name = friendly;
@@ -1146,7 +1207,7 @@ bool IntelMonitor::LoadSysfs()
         else
             c.name = "Intel Graphics";
 
-        c.hwmonDirs = FindHwmonDirs(devPath);
+        c.hwmonDirs = FindHwmonDirs(devPath, m_sysRoot + "/class/hwmon");
         m_cards.push_back(c);
     }
 
@@ -1199,7 +1260,7 @@ void IntelMonitor::OpenPmuCounters(Card& card)
         if (ch == ':')
             ch = '_';
     }
-    const std::string pmuDir = "/sys/bus/event_source/devices/" + pmuName;
+    const std::string pmuDir = m_sysRoot + "/bus/event_source/devices/" + pmuName;
 
     long long pmuType = 0;
     if (!ReadSysfsLL(pmuDir + "/type", pmuType) || pmuType <= 0)
@@ -1285,12 +1346,75 @@ void IntelMonitor::ClosePmuCounters(Card& card)
     card.pmu.clear();
 }
 
+void IntelMonitor::DumpEnvironment(const Card& card)
+{
+    LOGI("Intel diag: card=%s driver=%s pci=%s:%s bdf=%s hwmonDirs=%zu model='%s'",
+         card.cardPath.c_str(),
+         card.driver.empty() ? "none" : card.driver.c_str(),
+         card.vendorId.empty() ? "?" : card.vendorId.c_str(),
+         card.deviceId.empty() ? "?" : card.deviceId.c_str(),
+         card.bdf.empty() ? "?" : card.bdf.c_str(),
+         card.hwmonDirs.size(),
+         card.name.c_str());
+
+    // The PCI device directory: whether this kernel exports anything about the
+    // memory (a mem_info_* style file), and what else hangs off the card.
+    LogSysfsAttrs("Intel diag device", card.devPath, DumpSysfsAttrs(card.devPath, 48));
+
+    // Every hwmon attribute with its value: this is the list the sensor parsing
+    // has to match, so a field report says exactly what the driver registers.
+    for (const std::string& dir : card.hwmonDirs)
+        LogSysfsAttrs("Intel diag hwmon", dir, DumpSysfsAttrs(dir, 64));
+
+    // DRM card attributes (gt_cur_freq_mhz and the rest of the gt_* set).
+    LogSysfsAttrs("Intel diag card", card.cardPath, DumpSysfsAttrs(card.cardPath, 48, "gt_"));
+
+    // The PMU directory the utilization path needs: its type number, how many
+    // counters we managed to open, and the event names with their encoding.
+    if (card.driver.empty() || card.bdf.empty())
+    {
+        LOGI("Intel diag pmu: not addressable (driver=%s bdf=%s)",
+             card.driver.empty() ? "none" : card.driver.c_str(),
+             card.bdf.empty() ? "unknown" : card.bdf.c_str());
+        return;
+    }
+
+    std::string pmuName = card.driver + "_" + card.bdf;
+    for (char& ch : pmuName)
+    {
+        if (ch == ':')
+            ch = '_';
+    }
+    const std::string pmuDir = m_sysRoot + "/bus/event_source/devices/" + pmuName;
+
+    long long pmuType = 0;
+    const bool haveType = ReadSysfsLL(pmuDir + "/type", pmuType);
+    LOGI("Intel diag pmu: dir=%s type=%lld openedCounters=%zu",
+         pmuDir.c_str(), haveType ? pmuType : -1, card.pmu.size());
+    if (!haveType)
+    {
+        LOGI("Intel diag pmu: %s has no 'type' file - this kernel/driver does "
+             "not expose a PMU for this card.", pmuDir.c_str());
+        return;
+    }
+    LogSysfsAttrs("Intel diag pmu events", pmuDir + "/events",
+                  DumpSysfsAttrs(pmuDir + "/events", 32));
+}
+
 void IntelMonitor::CollectSysfs(std::vector<GpuMetrics>& out)
 {
     for (Card& c : m_cards)
     {
         if (!c.pmuTried)
             OpenPmuCounters(c);
+
+        // One-time report of what this kernel really offers: written after the
+        // PMU probe so that the dump also shows whether the counters came up.
+        if (!c.diagDumped)
+        {
+            c.diagDumped = true;
+            DumpEnvironment(c);
+        }
 
         GpuMetrics gm{};
         gm.name = c.name;
@@ -1382,9 +1506,11 @@ void IntelMonitor::CollectSysfs(std::vector<GpuMetrics>& out)
 
 #endif // PLATFORM_WINDOWS
 
-IntelMonitor::IntelMonitor()
+IntelMonitor::IntelMonitor(const char* sysRoot)
 {
 #ifdef PLATFORM_WINDOWS
+    // The Windows source is IGCL plus DXGI; the sysfs root is not used there.
+    (void)sysRoot;
     if (LoadIgcl())
         m_available = InitAdapters();
     if (!m_available)
@@ -1393,6 +1519,7 @@ IntelMonitor::IntelMonitor()
         m_adapters.clear();
     }
 #else
+    m_sysRoot = (sysRoot && *sysRoot) ? sysRoot : "/sys";
     m_available = LoadSysfs();
 #endif
 }
