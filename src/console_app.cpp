@@ -732,14 +732,11 @@ int main(int argc, char* argv[])
     // only to this file, so without it a console-only run - the usual case on a
     // headless Linux box - gives no way to see why a metric is missing.
     {
+        // GetAppConfigDir creates the directory on both platforms (it is the
+        // directory of loadgraph.cfg), so no separate mkdir step is needed.
         const std::string logDir = GetAppConfigDir();
         if (!logDir.empty())
-        {
-#ifdef PLATFORM_LINUX
-            EnsureDirectoryExists(logDir);
-#endif
             Logger::Init((logDir + "/loadgraph_tty.log").c_str());
-        }
     }
 
     // JSONL snapshot log: same per-user directory as loadgraph.cfg on both
