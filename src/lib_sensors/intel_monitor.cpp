@@ -1094,12 +1094,15 @@ bool ReadEventConfig(const std::string& path, uint64_t& config)
 /// names starting with a prefix, and always bounded: a diagnostic dump must
 /// not flood the log on a driver with a long attribute list.
 std::vector<std::string> DumpSysfsAttrs(const std::string& dir, size_t maxAttrs,
-                                        const char* prefix = nullptr)
+                                        const char* prefix = nullptr,
+                                        bool (*keep)(const std::string&) = nullptr)
 {
     std::vector<std::string> out;
     for (const std::string& name : ListDirEntries(dir))
     {
         if (prefix && name.compare(0, std::strlen(prefix), prefix) != 0)
+            continue;
+        if (keep && !keep(name))
             continue;
         if (out.size() >= maxAttrs)
         {
@@ -1124,10 +1127,28 @@ std::vector<std::string> DumpSysfsAttrs(const std::string& dir, size_t maxAttrs,
     return out;
 }
 
+/// PCI device attributes worth logging: the identity files, the power state and
+/// anything whose name mentions memory - that is the only place a driver could
+/// expose a VRAM size without a query. The rest of the directory on a real card
+/// is SR-IOV knobs, i2c adapters and BAR plumbing: dozens of lines of noise.
+bool IsInterestingDeviceAttr(const std::string& name)
+{
+    static const char* kExact[] = { "vendor", "device", "class", "revision",
+                                    "subsystem_vendor", "subsystem_device",
+                                    "power_state", "driver", "label", "enable" };
+    for (const char* want : kExact)
+    {
+        if (name == want)
+            return true;
+    }
+    return name.find("mem") != std::string::npos ||
+           name.find("bar") != std::string::npos ||
+           name.find("resource0") != std::string::npos;
+}
+
 /// Writes a labelled list of attributes, six per log line.
 void LogSysfsAttrs(const char* label, const std::string& where,
-                   const std::vector<std::string>& attrs)
-{
+                   const std::vector<std::string>& attrs){
     if (attrs.empty())
     {
         LOGI("%s: %s: (none)", label, where.c_str());
@@ -1183,13 +1204,13 @@ bool ReadPmuFormatRange(const std::string& formatDir, const std::string& name,
     return true;
 }
 
-/// Opens one counter of a PMU type. pid -1 with the current CPU means
+/// Opens one counter of a PMU type. pid -1 with the given CPU means
 /// system-wide counting, the only mode a GPU PMU offers; it needs CAP_PERFMON
 /// (or perf_event_paranoid set to 0), which a normal desktop session lacks.
 /// Returns the counter descriptor, or -(errno) when the kernel refused the
 /// event: the caller has to tell a permission denial (retrying the other events
 /// is pointless) from a rejected event encoding (try the next one).
-int OpenPmuCounter(uint32_t pmuType, uint64_t config)
+int OpenPmuCounter(uint32_t pmuType, uint64_t config, int cpu)
 {
     struct perf_event_attr attr;
     memset(&attr, 0, sizeof(attr));
@@ -1201,16 +1222,42 @@ int OpenPmuCounter(uint32_t pmuType, uint64_t config)
     attr.read_format = PERF_FORMAT_TOTAL_TIME_ENABLED;
     attr.disabled    = 1;
 
-    int cpu = sched_getcpu();
-    if (cpu < 0)
-        cpu = 0;
-
     const long fd = syscall(__NR_perf_event_open, &attr, -1, cpu, -1, 0);
     if (fd < 0)
         return -errno;
 
     ioctl(fd, PERF_EVENT_IOC_ENABLE, 0);
     return static_cast<int>(fd);
+}
+
+/// Reads the "cpumask" attribute of a PMU directory: the list of CPUs the
+/// kernel accepts counters on ("0", "0,2,4", "0-11"). A GPU PMU is registered
+/// on one CPU only - i915_pmu_event_init answers -EINVAL for anything else
+/// ("only allow running on one cpu at a time: if (!cpumask_test_cpu(event->cpu,
+/// &i915_pmu_cpumask))") - so the counter has to be created on that CPU and not
+/// on whichever CPU the poll thread happens to run on.
+bool ReadPmuCpuMaskFirst(const std::string& pmuDir, int& cpu)
+{
+    std::string s;
+    if (!ReadSysfsStr(pmuDir + "/cpumask", s))
+        return false;
+
+    size_t i = 0;
+    while (i < s.size() && (s[i] == ' ' || s[i] == '\t'))
+        ++i;
+    if (i >= s.size() || s[i] < '0' || s[i] > '9')
+        return false;
+
+    long long value = 0;
+    while (i < s.size() && s[i] >= '0' && s[i] <= '9')
+    {
+        value = value * 10 + (s[i] - '0');
+        ++i;
+        if (value > 4096)           // absurd: refuse to use a garbage mask
+            return false;
+    }
+    cpu = static_cast<int>(value);
+    return true;
 }
 
 /// Utilization as the ratio of two counter deltas, clamped to [0, 100]. Returns
@@ -1329,7 +1376,50 @@ void ParseXeRegions(const std::vector<uint8_t>& blob, uint64_t& total,
     }
 }
 
+/// PMU directory names to try for a driver: the plain driver name first (an
+/// integrated GPU registers its i915 PMU as just "i915", only a discrete one
+/// gets "i915_<pci>") and the per-device spelling, in which the kernel replaces
+/// the colons of the PCI address by underscores because tools/perf reserves
+/// them. Both spellings are probed instead of guessed.
+std::vector<std::string> PmuNameCandidates(const std::string& driver, const std::string& bdf)
+{
+    std::vector<std::string> names;
+    if (driver.empty())
+        return names;
+
+    names.push_back(driver);
+    if (!bdf.empty())
+    {
+        std::string per = driver + "_" + bdf;
+        for (char& ch : per)
+        {
+            if (ch == ':')
+                ch = '_';
+        }
+        names.push_back(per);
+    }
+    return names;
+}
+
 } // namespace
+
+bool IntelMonitor::ResolvePmuDir(const Card& card, std::string& dir, long long& pmuType) const
+{
+    const std::string root = m_sysRoot + "/bus/event_source/devices/";
+    for (const std::string& name : PmuNameCandidates(card.driver, card.bdf))
+    {
+        long long value = 0;
+        if (ReadSysfsLL(root + name + "/type", value) && value > 0)
+        {
+            dir     = root + name;
+            pmuType = value;
+            return true;
+        }
+    }
+    dir.clear();
+    pmuType = 0;
+    return false;
+}
 
 bool IntelMonitor::LoadSysfs()
 {
@@ -1434,33 +1524,96 @@ void IntelMonitor::OpenPmuCounters(Card& card)
              card.driver.empty() ? "none" : card.driver.c_str());
         return;
     }
-    if (card.bdf.empty())
+    std::string pmuDir;
+    long long   pmuTypeValue = 0;
+    if (!ResolvePmuDir(card, pmuDir, pmuTypeValue))
     {
-        LOGI("Intel: PCI address of the card is unknown, the PMU cannot be found.");
+        // Say what was tried and what the kernel really offers for this driver,
+        // so the log answers "unknown spelling" versus "no PMU at all".
+        std::string tried;
+        for (const std::string& n : PmuNameCandidates(card.driver, card.bdf))
+        {
+            if (!tried.empty())
+                tried += ", ";
+            tried += n;
+        }
+        std::string seen;
+        for (const std::string& e : ListDirEntries(m_sysRoot + "/bus/event_source/devices"))
+        {
+            if (card.driver.empty() || e.compare(0, card.driver.size(), card.driver) != 0)
+                continue;
+            if (!seen.empty())
+                seen += ' ';
+            seen += e;
+        }
+        LOGI("Intel: no %s PMU in %s/bus/event_source/devices (tried: %s; sources "
+             "starting with '%s': %s) - GPU utilization is not reported.",
+             card.driver.c_str(), m_sysRoot.c_str(), tried.c_str(),
+             card.driver.c_str(), seen.empty() ? "none" : seen.c_str());
         return;
     }
-
-    std::string pmuName = card.driver + "_" + card.bdf;
-    for (char& ch : pmuName)
-    {
-        if (ch == ':')
-            ch = '_';
-    }
-    const std::string pmuDir = m_sysRoot + "/bus/event_source/devices/" + pmuName;
-
-    long long pmuTypeValue = 0;
-    if (!ReadSysfsLL(pmuDir + "/type", pmuTypeValue) || pmuTypeValue <= 0)
-    {
-        LOGI("Intel: no %s PMU (%s) in /sys/bus/event_source/devices - GPU "
-             "utilization is not reported.", card.driver.c_str(), pmuName.c_str());
-        return;
-    }
+    card.pmuDir  = pmuDir;
     const uint32_t pmuType = static_cast<uint32_t>(pmuTypeValue);
+    LOGI("Intel: %s PMU found at %s (type=%lld).",
+         card.driver.c_str(), pmuDir.c_str(), pmuTypeValue);
+
+    // CPU the counters have to be created on. The PMU's own cpumask is the
+    // answer when the kernel publishes it; the thread's current CPU and CPU 0
+    // are the fallbacks for a driver without that attribute. Getting this wrong
+    // is silent: the kernel simply refuses every counter with EINVAL.
+    std::vector<int> cpuCandidates;
+    int pmuCpu = -1;
+    if (ReadPmuCpuMaskFirst(pmuDir, pmuCpu))
+        cpuCandidates.push_back(pmuCpu);
+    const int selfCpu = sched_getcpu();
+    if (selfCpu >= 0 &&
+        std::find(cpuCandidates.begin(), cpuCandidates.end(), selfCpu) == cpuCandidates.end())
+        cpuCandidates.push_back(selfCpu);
+    if (std::find(cpuCandidates.begin(), cpuCandidates.end(), 0) == cpuCandidates.end())
+        cpuCandidates.push_back(0);
+
+    // Once a counter opened on one CPU, every later counter of the same card is
+    // created there: the kernel is consistent about it, and probing every CPU
+    // for every event would be pointless work.
+    int workingCpu = -1;
+    auto openCounter = [&](uint64_t config) -> int
+    {
+        std::vector<int> order;
+        if (workingCpu >= 0)
+            order.push_back(workingCpu);
+        for (int c : cpuCandidates)
+        {
+            if (c != workingCpu)
+                order.push_back(c);
+        }
+
+        for (int cpu : order)
+        {
+            const int fd = OpenPmuCounter(pmuType, config, cpu);
+            if (fd >= 0)
+            {
+                workingCpu = cpu;
+                return fd;
+            }
+            // Only a rejected CPU is worth retrying; a permission denial or an
+            // unsupported event gives the same answer on every CPU.
+            if (fd != -EINVAL)
+                return fd;
+        }
+        return -EINVAL;
+    };
 
     // A kernel that refuses the counters does so for every event, so the first
-    // permission error ends the probe and is the one error reported.
+    // permission error ends the probe and is the one error reported. Any other
+    // rejection (an event this driver instance does not accept) is recorded as
+    // well: without the errno and the paranoid setting a field log cannot tell
+    // "not allowed to ask" from "the answer does not exist".
     bool permissionDenied = false;
     int  permissionErrno  = 0;
+    bool otherDenied      = false;
+    int  otherErrno       = 0;
+    std::string otherEvent;
+    size_t probedEvents   = 0;
 
     if (card.driver == "i915")
     {
@@ -1482,7 +1635,8 @@ void IntelMonitor::OpenPmuCounters(Card& card)
             if (!ReadEventConfig(pmuDir + "/events/" + event, config))
                 continue;
 
-            const int fd = OpenPmuCounter(pmuType, config);
+            ++probedEvents;
+            const int fd = openCounter(config);
             if (fd < 0)
             {
                 if (fd == -EACCES || fd == -EPERM)
@@ -1490,6 +1644,17 @@ void IntelMonitor::OpenPmuCounters(Card& card)
                     permissionDenied = true;
                     permissionErrno  = -fd;
                     break;
+                }
+                if (!otherDenied)
+                {
+                    otherDenied = true;
+                    otherErrno  = -fd;
+                    otherEvent  = event + " config=0x" + [&] {
+                        char buf[24];
+                        snprintf(buf, sizeof(buf), "%llx",
+                                 static_cast<unsigned long long>(config));
+                        return std::string(buf);
+                    }();
                 }
                 continue;
             }
@@ -1517,7 +1682,7 @@ void IntelMonitor::OpenPmuCounters(Card& card)
             !ReadPmuFormatRange(pmuDir + "/format", "engine_instance", instLsb, instMsb))
         {
             LOGI("Intel: the xe PMU %s has no engine_class/engine_instance format "
-                 "description - GPU utilization is not reported.", pmuName.c_str());
+                 "description - GPU utilization is not reported.", pmuDir.c_str());
             return;
         }
 
@@ -1527,9 +1692,9 @@ void IntelMonitor::OpenPmuCounters(Card& card)
             !ReadEventConfig(pmuDir + "/events/engine-total-ticks", totalId))
         {
             LOGI("Intel: the xe PMU %s has no engine-active-ticks and "
-                 "engine-total-ticks events (the kernel exposes them only when the "
-                 "GuC reports engine activity) - GPU utilization is not reported.",
-                 pmuName.c_str());
+                 "engine-total-ticks events (the kernel exposes them only from "
+                 "v6.15 and only when the GuC reports engine activity) - GPU "
+                 "utilization is not reported.", pmuDir.c_str());
             return;
         }
 
@@ -1549,7 +1714,8 @@ void IntelMonitor::OpenPmuCounters(Card& card)
                     (static_cast<uint64_t>(engineClass) << classLsb) |
                     (static_cast<uint64_t>(instance) << instLsb);
 
-                const int activeFd = OpenPmuCounter(pmuType, activeId | bits);
+                ++probedEvents;
+                const int activeFd = openCounter(activeId | bits);
                 if (activeFd < 0)
                 {
                     if (activeFd == -EACCES || activeFd == -EPERM)
@@ -1558,10 +1724,21 @@ void IntelMonitor::OpenPmuCounters(Card& card)
                         permissionErrno  = -activeFd;
                         break;
                     }
+                    // ENOENT/EINVAL are the normal answer for an engine this
+                    // card does not have, so they are not worth reporting; any
+                    // other code is recorded once.
+                    if (!otherDenied && -activeFd != ENOENT && -activeFd != EINVAL)
+                    {
+                        otherDenied = true;
+                        otherErrno  = -activeFd;
+                        otherEvent  = "engine-active-ticks class=" +
+                                      std::to_string(engineClass) +
+                                      " instance=" + std::to_string(instance);
+                    }
                     continue;
                 }
 
-                const int totalFd = OpenPmuCounter(pmuType, totalId | bits);
+                const int totalFd = openCounter(totalId | bits);
                 if (totalFd < 0)
                 {
                     close(activeFd);
@@ -1584,22 +1761,41 @@ void IntelMonitor::OpenPmuCounters(Card& card)
 
     if (card.pmu.empty())
     {
+        // /proc/sys/kernel/perf_event_paranoid decides who may count at all: 2
+        // is the usual desktop default, 4 (Ubuntu 24.04) additionally denies PMU
+        // counters to unprivileged callers even for their own process.
+        long long paranoid = -1;
+        ReadSysfsLL("/proc/sys/kernel/perf_event_paranoid", paranoid);
+
         if (permissionDenied)
         {
-            LOGI("Intel: perf_event_open for the %s PMU failed (errno=%d). GPU "
-                 "utilization needs CAP_PERFMON, e.g. \"sudo setcap "
-                 "cap_perfmon=ep <loadgraph binary>\"; until then the utilization "
-                 "stays unreported.", card.driver.c_str(), permissionErrno);
+            LOGI("Intel: perf_event_open for the %s PMU failed (errno=%d, "
+                 "perf_event_paranoid=%lld). GPU utilization needs CAP_PERFMON, "
+                 "e.g. \"sudo setcap cap_perfmon=ep <loadgraph binary>\"; until "
+                 "then the utilization stays unreported.",
+                 card.driver.c_str(), permissionErrno, paranoid);
+        }
+        else if (otherDenied)
+        {
+            // The counters are reachable but this driver instance refuses the
+            // event: usually the platform does not support it, or the event is
+            // reserved to root (perf_event_paranoid 4 on the kernel that
+            // introduced the PMU access check).
+            LOGI("Intel: the %s PMU (%s) refused %s: errno=%d, "
+                 "perf_event_paranoid=%lld, probed events=%zu - GPU utilization "
+                 "is not reported.", card.driver.c_str(), pmuDir.c_str(),
+                 otherEvent.c_str(), otherErrno, paranoid, probedEvents);
         }
         else
         {
-            LOGI("Intel: the %s PMU of %s exposes no usable engine counters - GPU "
-                 "utilization is not reported.", card.driver.c_str(), card.bdf.c_str());
+            LOGI("Intel: the %s PMU (%s) exposes no engine counter events "
+                 "(found %zu) - GPU utilization is not reported.",
+                 card.driver.c_str(), pmuDir.c_str(), probedEvents);
         }
         return;
     }
-    LOGI("Intel: %s PMU opened, %zu engine counters for %s.",
-         card.driver.c_str(), card.pmu.size(), card.bdf.c_str());
+    LOGI("Intel: %s PMU opened, %zu engine counters for %s (counters created on "
+         "cpu %d).", card.driver.c_str(), card.pmu.size(), card.bdf.c_str(), workingCpu);
 }
 
 void IntelMonitor::ClosePmuCounters(Card& card)
@@ -1830,9 +2026,11 @@ void IntelMonitor::DumpEnvironment(const Card& card)
          card.hwmonDirs.size(),
          card.name.c_str());
 
-    // The PCI device directory: whether this kernel exports anything about the
-    // memory (a mem_info_* style file), and what else hangs off the card.
-    LogSysfsAttrs("Intel diag device", card.devPath, DumpSysfsAttrs(card.devPath, 48));
+    // The PCI device directory: filtered to identity and memory related files
+    // (see IsInterestingDeviceAttr), because that is where a driver could
+    // publish memory information without a query.
+    LogSysfsAttrs("Intel diag device", card.devPath,
+                  DumpSysfsAttrs(card.devPath, 24, nullptr, IsInterestingDeviceAttr));
 
     // Every hwmon attribute with its value: this is the list the sensor parsing
     // has to match, so a field report says exactly what the driver registers.
@@ -1854,32 +2052,42 @@ void IntelMonitor::DumpEnvironment(const Card& card)
 
     // The PMU directory the utilization path needs: its type number, how many
     // counters we managed to open, and the event names with their encoding.
-    if (card.driver.empty() || card.bdf.empty())
+    if (card.driver.empty())
     {
-        LOGI("Intel diag pmu: not addressable (driver=%s bdf=%s)",
-             card.driver.empty() ? "none" : card.driver.c_str(),
-             card.bdf.empty() ? "unknown" : card.bdf.c_str());
+        LOGI("Intel diag pmu: no driver bound to %s", card.cardPath.c_str());
         return;
     }
 
-    std::string pmuName = card.driver + "_" + card.bdf;
-    for (char& ch : pmuName)
+    std::string pmuDir;
+    long long   pmuType = 0;
+    if (!ResolvePmuDir(card, pmuDir, pmuType))
     {
-        if (ch == ':')
-            ch = '_';
-    }
-    const std::string pmuDir = m_sysRoot + "/bus/event_source/devices/" + pmuName;
-
-    long long pmuType = 0;
-    const bool haveType = ReadSysfsLL(pmuDir + "/type", pmuType);
-    LOGI("Intel diag pmu: dir=%s type=%lld openedCounters=%zu",
-         pmuDir.c_str(), haveType ? pmuType : -1, card.pmu.size());
-    if (!haveType)
-    {
-        LOGI("Intel diag pmu: %s has no 'type' file - this kernel/driver does "
-             "not expose a PMU for this card.", pmuDir.c_str());
+        std::string tried;
+        for (const std::string& n : PmuNameCandidates(card.driver, card.bdf))
+        {
+            if (!tried.empty())
+                tried += ", ";
+            tried += n;
+        }
+        std::string seen;
+        for (const std::string& e : ListDirEntries(m_sysRoot + "/bus/event_source/devices"))
+        {
+            if (e.compare(0, card.driver.size(), card.driver) != 0)
+                continue;
+            if (!seen.empty())
+                seen += ' ';
+            seen += e;
+        }
+        LOGI("Intel diag pmu: none found (tried: %s; sources starting with '%s': %s)",
+             tried.c_str(), card.driver.c_str(), seen.empty() ? "none" : seen.c_str());
         return;
     }
+
+    std::string cpuMask;
+    ReadSysfsStr(pmuDir + "/cpumask", cpuMask);
+    LOGI("Intel diag pmu: dir=%s type=%lld cpumask=%s openedCounters=%zu",
+         pmuDir.c_str(), pmuType, cpuMask.empty() ? "none" : cpuMask.c_str(),
+         card.pmu.size());
     LogSysfsAttrs("Intel diag pmu events", pmuDir + "/events",
                   DumpSysfsAttrs(pmuDir + "/events", 32));
 

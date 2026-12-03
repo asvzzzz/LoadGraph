@@ -42,6 +42,7 @@
 #include "gpu_monitor.h"
 #include "metrics_api.h"
 #include "jsonl_log.h"
+#include "logger.h"
 #include "http_server.h"
 #include "console_colors.h"
 #ifdef PLATFORM_WINDOWS
@@ -723,6 +724,24 @@ int main(int argc, char* argv[])
     // Bar width: ~60% of available columns, min 20, max 60.
     const int barCols = std::min(60, std::max(20, (consW - 18) * 60 / 100));
 
+    // Text log: the same per-user directory as loadgraph.cfg. The GUI writes
+    // loadgraph.log, the console build uses its own file name - Logger::Init
+    // truncates the file it opens, so two running builds must not fight over
+    // one log. Everything the GPU monitors say about a driver (which device was
+    // found, what the kernel really exposes, why a permission was refused) goes
+    // only to this file, so without it a console-only run - the usual case on a
+    // headless Linux box - gives no way to see why a metric is missing.
+    {
+        const std::string logDir = GetAppConfigDir();
+        if (!logDir.empty())
+        {
+#ifdef PLATFORM_LINUX
+            EnsureDirectoryExists(logDir);
+#endif
+            Logger::Init((logDir + "/loadgraph_tty.log").c_str());
+        }
+    }
+
     // JSONL snapshot log: same per-user directory as loadgraph.cfg on both
     // platforms; the current directory is the fallback when none could be
     // resolved. The writer throttles itself to one snapshot per 5 s.
@@ -885,6 +904,7 @@ int main(int argc, char* argv[])
     // not be destroyed while joinable (would call std::terminate).
     StopHttpServer();
     MetricsShutdown();
+    Logger::Close();
 
 #ifdef PLATFORM_WINDOWS
     printf("\x1b[90m\n  Goodbye.\x1b[0m\n");

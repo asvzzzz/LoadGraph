@@ -219,6 +219,9 @@ private:
         uint64_t prevEnergyUs  = 0;   // monotonic clock, microseconds
         // The PMU probe is done once; a permission denial is not retried.
         bool     pmuTried = false;
+        // The PMU directory that was actually found for this card (empty when
+        // there is none). The name is not predictable: see ResolvePmuDir.
+        std::string pmuDir;
         // One-shot "Intel diag:" dump of what this kernel actually exposes.
         bool     diagDumped = false;
         std::vector<PmuCounter> pmu;
@@ -236,6 +239,13 @@ private:
     /// Opens the engine activity counters of the driver PMU. Needs CAP_PERFMON;
     /// when it is denied the utilization stays unreported and the log says why.
     void OpenPmuCounters(Card& card);
+    /// Finds the PMU directory of a card. The name is not predictable: i915
+    /// registers the PMU of an integrated GPU under the plain name "i915" and
+    /// only a discrete one as "i915_<bdf>" (i915_pmu.c: "IGP is 0000:00:02.0",
+    /// `if (!is_igp(i915)) pmu->name = kasprintf("i915_%s", ...)`; from v6.16 the
+    /// condition is IS_DGFX), while xe always uses "xe_<bdf>". Both spellings are
+    /// tried and the one with a readable "type" file wins.
+    bool ResolvePmuDir(const Card& card, std::string& dir, long long& pmuType) const;
     void ClosePmuCounters(Card& card);
     /// VRAM total and usage from the driver memory-region query (i915
     /// DRM_I915_QUERY_MEMORY_REGIONS, xe DRM_XE_DEVICE_QUERY_MEM_REGIONS).
