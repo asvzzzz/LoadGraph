@@ -33,9 +33,11 @@ time, so the build starts on a machine without any GPU.
 .SH OPTIONS
 .TP
 .BI "\-port " N
-Serve the web dashboard on port
+Start the built-in HTTP server on port
 .I N
-instead of the port from the configuration file.
+instead of the port from the configuration file.  This also turns the server on
+when the configuration leaves it off
+.RB ( "http_enabled": false ).
 .TP
 .BR \-h ", " \-\-help
 Print the usage line and exit.
@@ -51,6 +53,12 @@ the same time without fighting over one file
 .I ~/.config/loadgraph/loadgraph.jsonl
 metric snapshots every 5 seconds, written only with
 .B "log_file": true
+.TP
+.I ~/.config/loadgraph/loadgraph_http.log
+HTTP access log, shared with the window build, written while the server runs
+and
+.B "http_log"
+is true (the default)
 .SH SEE ALSO
 .BR loadgraph (1)
 .SH AUTHORS

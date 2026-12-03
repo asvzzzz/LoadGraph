@@ -329,12 +329,16 @@ The `debian/` directory packages the Linux build with debhelper 13 and
 
 ```bash
 sudo apt install debhelper cmake g++ make libwxgtk3.2-dev
-dpkg-buildpackage -us -uc -b          # -> ../loadgraph_1.0.0-1_amd64.deb
-sudo apt install ../loadgraph_1.0.0-1_amd64.deb
+dpkg-buildpackage -us -uc -b           # -> ../loadgraph_<version>_amd64.deb
+sudo apt install ../loadgraph_*_amd64.deb
 ```
 
-The package installs what the CMake install rules install:
+`dpkg-buildpackage -us -uc -b` builds the binary package only, which is what a
+git clone supports. A source package (`-S`) additionally needs an
+`loadgraph_1.0.0.orig.tar.gz` next to the tree, built from the same upstream
+content without `debian/`; `dpkg-source` refuses to invent one.
 
+The package installs what the CMake install rules install:
 ```
 /usr/bin/LoadGraphGUI      the wxWidgets window
 /usr/bin/LoadGraphTTY      the console dashboard
@@ -368,7 +372,8 @@ no default build type and debhelper leaves the variable empty, while the
 build.
 
 Verified on Linux Mint 22 (Ubuntu 24.04 noble base, amd64, kernel 6.8): the
-build, `lintian` with 0 errors, `sudo apt install ./loadgraph_*.deb` with the
+build, `lintian` with no findings on the binary package and no errors on the
+source package, `sudo apt install ./loadgraph_*.deb` with the
 dependencies resolved from the archive, and both installed binaries running.
 
 ## Configuration

@@ -327,9 +327,14 @@ WXSTATIC_ROOT=$HOME/wxstatic cmake ..
 
 ```bash
 sudo apt install debhelper cmake g++ make libwxgtk3.2-dev
-dpkg-buildpackage -us -uc -b          # -> ../loadgraph_1.0.0-1_amd64.deb
-sudo apt install ../loadgraph_1.0.0-1_amd64.deb
+dpkg-buildpackage -us -uc -b           # -> ../loadgraph_<версия>_amd64.deb
+sudo apt install ../loadgraph_*_amd64.deb
 ```
+
+`dpkg-buildpackage -us -uc -b` собирает только бинарный пакет - ровно то, что
+поддерживает клон git. Для исходного пакета (`-S`) рядом с деревом нужен ещё
+`loadgraph_1.0.0.orig.tar.gz`, собранный из того же upstream-содержимого без
+`debian/`: `dpkg-source` придумывать его отказывается.
 
 В пакет попадает ровно то, что описано установочными правилами CMake:
 
@@ -365,7 +370,8 @@ libwxbase3.2-1t64 (>= 3.2.4+dfsg), libwxgtk3.2-1t64 (>= 3.2.4+dfsg)
 потребление CPU `< 1%` при интервале опроса 1000 мс — свойство именно Release-сборки.
 
 Проверено на Linux Mint 22 (база Ubuntu 24.04 noble, amd64, ядро 6.8): сборка,
-`lintian` без ошибок, `sudo apt install ./loadgraph_*.deb` с разрешением
+`lintian` без замечаний к бинарному пакету и без ошибок к исходному,
+`sudo apt install ./loadgraph_*.deb` с разрешением
 зависимостей из архива и запуск обоих установленных бинарников.
 
 ## Конфигурация

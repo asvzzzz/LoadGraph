@@ -75,6 +75,12 @@ text log, truncated on every start
 .I ~/.config/loadgraph/loadgraph.jsonl
 metric snapshots every 5 seconds, written only with
 .B "log_file": true
+.TP
+.I ~/.config/loadgraph/loadgraph_http.log
+HTTP access log, written while the server is on and
+.B "http_log"
+is true (the default).  Unlike the text log it is appended across runs, it
+records at most 25 lines per second and it is truncated once it passes 1 MiB.
 .PP
 The built-in HTTP server is off unless the configuration turns it on
 .RB ( http_enabled ", default " false ).
@@ -86,9 +92,9 @@ on
 .B http_port
 (default 9115), protected by HTTP Basic authentication
 .RB ( http_user / http_pass )
-when
+unless
 .B http_auth
-is true.
+is set to false (it is true by default).
 .SH SIGNALS
 On Linux
 .BR SIGINT ", " SIGTERM " and " SIGHUP

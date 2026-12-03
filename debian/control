@@ -4,8 +4,8 @@ Priority: optional
 Maintainer: Sergey Andyk <asvzzz@narod.ru>
 Build-Depends: debhelper-compat (= 13),
                cmake,
-               g++,
-               make,
+               g++ (>= 4:12),
+               make (>= 4.3),
                libwxgtk3.2-dev
 Standards-Version: 4.7.0
 Homepage: https://github.com/asvzzzz/LoadGraph

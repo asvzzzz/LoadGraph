@@ -1,3 +1,24 @@
+loadgraph (1.0.0-2) noble; urgency=medium
+
+  * debian/copyright: the Format field pointed at a URL that does not exist.
+    It is now the URI of the specification itself,
+    https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/.
+    lintian does not read debian/copyright when it is given a binary .deb,
+    which is why the first pass reported no error for it.
+  * debian/control: version the Build-Depends on g++ and make.  Both are part
+    of build-essential, so a build daemon has them anyway and Policy asks for
+    a version when a package names one of them regardless.  The bounds are
+    satisfied by the toolchain this package was built and tested with (g++
+    4:13.2 and make 4.3 on Ubuntu 24.04).
+  * loadgraph(1), loadgraph-tty(1): document loadgraph_http.log, the HTTP
+    access log that the program writes in the same directory and that was
+    missing from FILES (appended across runs, at most 25 lines per second,
+    truncated past 1 MiB), state that http_auth is true by default, and say
+    what -port actually does: it starts the server, so it also turns it on
+    when the configuration leaves it off.
+
+ -- Sergey Andyk <asvzzz@narod.ru>  Thu, 03 Dec 2026 21:32:40 +0700
+
 loadgraph (1.0.0-1) noble; urgency=medium
 
   * First Debian packaging: the wxWidgets window installs as

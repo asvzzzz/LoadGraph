@@ -1,4 +1,4 @@
-Format: https://www.debian.org/doc/policies/debian-doc/policy_appendix_1.html
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: LoadGraph
 Upstream-Contact: Sergey Andyk <asvzzz@narod.ru>
 Source: https://github.com/asvzzzz/LoadGraph
