@@ -176,6 +176,55 @@ bool EnumerateDxgiIntel(IDXGIFactory1* factory, std::vector<DxgiIntelAdapter>& o
     return !out.empty();
 }
 
+/// Short ASCII name of an IGCL return code, used in the log. nullptr means the
+/// code is outside the table - the caller always prints the number as well.
+const char* DecodeIgclResult(ctl_result_t res)
+{
+    switch (res)
+    {
+        case CTL_RESULT_SUCCESS:                        return "SUCCESS";
+        case CTL_RESULT_ERROR_DEVICE_LOST:              return "DEVICE_LOST";
+        case CTL_RESULT_ERROR_OUT_OF_HOST_MEMORY:       return "OUT_OF_HOST_MEMORY";
+        case CTL_RESULT_ERROR_OUT_OF_DEVICE_MEMORY:     return "OUT_OF_DEVICE_MEMORY";
+        case CTL_RESULT_ERROR_INSUFFICIENT_PERMISSIONS: return "INSUFFICIENT_PERMISSIONS";
+        case CTL_RESULT_ERROR_NOT_AVAILABLE:            return "NOT_AVAILABLE";
+        case CTL_RESULT_ERROR_UNINITIALIZED:            return "UNINITIALIZED";
+        case CTL_RESULT_ERROR_UNSUPPORTED_VERSION:      return "UNSUPPORTED_VERSION";
+        case CTL_RESULT_ERROR_UNSUPPORTED_FEATURE:      return "UNSUPPORTED_FEATURE";
+        case CTL_RESULT_ERROR_INVALID_ARGUMENT:         return "INVALID_ARGUMENT";
+        case CTL_RESULT_ERROR_INVALID_API_HANDLE:       return "INVALID_API_HANDLE";
+        case CTL_RESULT_ERROR_INVALID_NULL_HANDLE:      return "INVALID_NULL_HANDLE";
+        case CTL_RESULT_ERROR_INVALID_NULL_POINTER:     return "INVALID_NULL_POINTER";
+        case CTL_RESULT_ERROR_INVALID_SIZE:             return "INVALID_SIZE";
+        case CTL_RESULT_ERROR_UNSUPPORTED_SIZE:         return "UNSUPPORTED_SIZE";
+        case CTL_RESULT_ERROR_LOAD:                     return "LOAD";
+        case CTL_RESULT_ERROR_DEVICE_UNAVAILABLE:       return "DEVICE_UNAVAILABLE";
+        default:                                        return nullptr;
+    }
+}
+
+/// Reports one ABI probe (the probe buffers themselves come from igcl_min.h).
+/// Nothing is logged when the driver accepted our Size and stayed inside the
+/// structure - the check only speaks up on a mismatch.
+void ReportAbiProbe(const char* callName, ctl_result_t res, bool wrotePast,
+                    size_t structSize)
+{
+    if (res == CTL_RESULT_SUCCESS && !wrotePast)
+        return;
+    if (wrotePast)
+    {
+        LOGE("Intel ABI: %s wrote past our %zu byte structure - the driver uses "
+             "a newer layout, igcl_min.h must be updated.", callName, structSize);
+    }
+    if (res != CTL_RESULT_SUCCESS)
+    {
+        const char* name = DecodeIgclResult(res);
+        LOGE("Intel ABI: %s rejected Size=%zu, returned %s (0x%08X).",
+             callName, structSize, name ? name : "unknown code",
+             static_cast<unsigned>(res));
+    }
+}
+
 } // namespace
 
 bool IntelMonitor::LoadIgcl()
@@ -255,16 +304,19 @@ bool IntelMonitor::LoadIgcl()
     const ctl_result_t res = m_fnInit(&args, &m_api);
     if (res != CTL_RESULT_SUCCESS || !m_api)
     {
-        LOGE("Intel: ctlInit failed (0x%08X). The Level Zero runtime of the Intel "
-             "graphics driver is normally missing in that case.", static_cast<unsigned>(res));
+        const char* name = DecodeIgclResult(res);
+        LOGE("Intel: ctlInit failed (%s 0x%08X). The Level Zero runtime of the "
+             "Intel graphics driver is normally missing in that case.",
+             name ? name : "unknown code", static_cast<unsigned>(res));
         m_api = nullptr;
         FreeIgcl();
         return false;
     }
 
+    m_implMajor = static_cast<unsigned>(IGCL_MAJOR_OF(args.SupportedVersion));
+    m_implMinor = static_cast<unsigned>(IGCL_MINOR_OF(args.SupportedVersion));
     LOGI("Intel: IGCL initialized, implementation version %u.%u.",
-         static_cast<unsigned>(IGCL_MAJOR_OF(args.SupportedVersion)),
-         static_cast<unsigned>(IGCL_MINOR_OF(args.SupportedVersion)));
+         m_implMajor, m_implMinor);
 
     OpenDxgi();
     return true;
@@ -326,9 +378,12 @@ void IntelMonitor::CloseDxgi()
 bool IntelMonitor::InitAdapters()
 {
     uint32_t count = 0;
-    if (m_fnEnumDevices(m_api, &count, nullptr) != CTL_RESULT_SUCCESS)
+    const ctl_result_t enumRes = m_fnEnumDevices(m_api, &count, nullptr);
+    if (enumRes != CTL_RESULT_SUCCESS)
     {
-        LOGE("Intel: ctlEnumerateDevices failed.");
+        const char* name = DecodeIgclResult(enumRes);
+        LOGE("Intel: ctlEnumerateDevices failed (%s 0x%08X).",
+             name ? name : "unknown code", static_cast<unsigned>(enumRes));
         return false;
     }
     if (count == 0)
@@ -370,6 +425,7 @@ bool IntelMonitor::InitAdapters()
                           CTL_ADAPTER_PROPERTIES_FLAG_INTEGRATED) != 0;
         a.name         = NameFromBuffer(props.name, sizeof(props.name));
         a.pciDeviceId  = static_cast<unsigned>(props.pci_device_id);
+        a.driverVersion = props.driver_version;
         a.bus          = props.adapter_bdf.bus;
         a.dev          = props.adapter_bdf.device;
         a.func         = props.adapter_bdf.function;
@@ -671,6 +727,91 @@ void IntelMonitor::CollectIgcl(std::vector<GpuMetrics>& out)
                  a.engines.size(), a.temps.size(), a.fans.size(), a.powers.size(),
                  a.powerLimitWatts, a.fanMaxRpm);
         }
+        AbiSelfCheck();
+    }
+}
+
+void IntelMonitor::AbiSelfCheck()
+{
+    if (m_adapters.empty())
+        return;
+
+    const Adapter& a = m_adapters[0];
+
+    // What the monitor assumes about the interface, so a report from the field
+    // can be compared with Intel's header without rebuilding anything.
+    LOGI("Intel ABI: IGCL %u.%u, adapter '%s' driverVersion=0x%016llX; local "
+         "sizes props=%zu engineStats=%zu tempProps=%zu fanProps=%zu "
+         "powerProps=%zu energy=%zu freqState=%zu",
+         m_implMajor, m_implMinor, a.name.c_str(),
+         static_cast<unsigned long long>(a.driverVersion),
+         sizeof(ctl_device_adapter_properties_t),
+         sizeof(ctl_engine_stats_t),
+         sizeof(ctl_temp_properties_t),
+         sizeof(ctl_fan_properties_t),
+         sizeof(ctl_power_properties_t),
+         sizeof(ctl_power_energy_counter_t),
+         sizeof(ctl_freq_state_t));
+
+    // Every probe is a call the monitor really makes, only into a buffer with
+    // sentinel-filled space behind the structure.
+    {
+        IgclProbe<ctl_device_adapter_properties_t> p{};
+        PrepareIgclProbe(p);
+        ReportAbiProbe("ctlGetDeviceProperties",
+                       m_fnGetDevProps(a.handle, &p.value),
+                       IgclProbeWrittenPast(p), sizeof(ctl_device_adapter_properties_t));
+    }
+    if (!a.engines.empty() && m_fnEngineActivity)
+    {
+        IgclProbe<ctl_engine_stats_t> p{};
+        PrepareIgclProbe(p);
+        ReportAbiProbe("ctlEngineGetActivity",
+                       m_fnEngineActivity(a.engines[0].handle, &p.value),
+                       IgclProbeWrittenPast(p), sizeof(ctl_engine_stats_t));
+    }
+    if (!a.temps.empty() && m_fnTempProps)
+    {
+        IgclProbe<ctl_temp_properties_t> p{};
+        PrepareIgclProbe(p);
+        ReportAbiProbe("ctlTemperatureGetProperties",
+                       m_fnTempProps(a.temps[0].handle, &p.value),
+                       IgclProbeWrittenPast(p), sizeof(ctl_temp_properties_t));
+    }
+    if (!a.fans.empty() && m_fnFanProps)
+    {
+        IgclProbe<ctl_fan_properties_t> p{};
+        PrepareIgclProbe(p);
+        ReportAbiProbe("ctlFanGetProperties",
+                       m_fnFanProps(a.fans[0], &p.value),
+                       IgclProbeWrittenPast(p), sizeof(ctl_fan_properties_t));
+    }
+    if (!a.powers.empty())
+    {
+        if (m_fnPowerProps)
+        {
+            IgclProbe<ctl_power_properties_t> p{};
+            PrepareIgclProbe(p);
+            ReportAbiProbe("ctlPowerGetProperties",
+                           m_fnPowerProps(a.powers[0].handle, &p.value),
+                           IgclProbeWrittenPast(p), sizeof(ctl_power_properties_t));
+        }
+        if (m_fnPowerEnergy)
+        {
+            IgclProbe<ctl_power_energy_counter_t> p{};
+            PrepareIgclProbe(p);
+            ReportAbiProbe("ctlPowerGetEnergyCounter",
+                           m_fnPowerEnergy(a.powers[0].handle, &p.value),
+                           IgclProbeWrittenPast(p), sizeof(ctl_power_energy_counter_t));
+        }
+    }
+    if (a.freqGpu && m_fnFreqState)
+    {
+        IgclProbe<ctl_freq_state_t> p{};
+        PrepareIgclProbe(p);
+        ReportAbiProbe("ctlFrequencyGetState",
+                       m_fnFreqState(a.freqGpu, &p.value),
+                       IgclProbeWrittenPast(p), sizeof(ctl_freq_state_t));
     }
 }
 

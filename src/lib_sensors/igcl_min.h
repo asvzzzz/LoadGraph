@@ -27,6 +27,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 #ifdef _WIN32
 #define IGCL_CALL __cdecl
@@ -49,12 +50,36 @@
 #define IGCL_MAX_DEVICE_NAME_LEN 100
 #define IGCL_MAX_RESERVED_SIZE   108
 
-// Return codes. Zero means success; anything else is logged as-is, so the
-// full set of Intel's error values does not have to be mirrored here.
-enum ctl_result_t
+// Return codes. Intel declares them as an enumeration, but the value travels as
+// a 32 bit integer and a newer driver may return a code this list does not
+// name, so the values are carried in an int32_t and the names below are plain
+// enumerators used only as constants: storing a value outside the declared set
+// into a small enum type would be undefined behaviour. The numeric values are
+// part of the interface definition, not labels we invented.
+typedef int32_t ctl_result_t;
+
+enum
 {
-    CTL_RESULT_SUCCESS = 0
+    CTL_RESULT_SUCCESS                        = 0x00000000,
+    CTL_RESULT_ERROR_DEVICE_LOST              = 0x00000003,
+    CTL_RESULT_ERROR_OUT_OF_HOST_MEMORY       = 0x00000004,
+    CTL_RESULT_ERROR_OUT_OF_DEVICE_MEMORY     = 0x00000005,
+    CTL_RESULT_ERROR_INSUFFICIENT_PERMISSIONS = 0x00000006,
+    CTL_RESULT_ERROR_NOT_AVAILABLE            = 0x00000007,
+    CTL_RESULT_ERROR_UNINITIALIZED            = 0x00000008,
+    CTL_RESULT_ERROR_UNSUPPORTED_VERSION      = 0x00000009,
+    CTL_RESULT_ERROR_UNSUPPORTED_FEATURE      = 0x0000000A,
+    CTL_RESULT_ERROR_INVALID_ARGUMENT         = 0x0000000B,
+    CTL_RESULT_ERROR_INVALID_API_HANDLE       = 0x0000000C,
+    CTL_RESULT_ERROR_INVALID_NULL_HANDLE      = 0x0000000D,
+    CTL_RESULT_ERROR_INVALID_NULL_POINTER     = 0x0000000E,
+    CTL_RESULT_ERROR_INVALID_SIZE             = 0x0000000F,
+    CTL_RESULT_ERROR_UNSUPPORTED_SIZE         = 0x00000010,
+    CTL_RESULT_ERROR_LOAD                     = 0x00000026,
+    CTL_RESULT_ERROR_DEVICE_UNAVAILABLE       = 0x00000027
 };
+
+static_assert(sizeof(ctl_result_t) == 4, "IGCL ABI: ctl_result_t is 32 bit");
 
 // ---------------------------------------------------------------------------
 // Opaque handles (Intel declares them as pointers to incomplete structs)
@@ -395,5 +420,45 @@ static_assert(offsetof(ctl_freq_state_t, tdp) == 24, "IGCL ABI: freq tdp");
 static_assert(offsetof(ctl_freq_state_t, efficient) == 32, "IGCL ABI: freq efficient");
 static_assert(offsetof(ctl_freq_state_t, actual) == 40, "IGCL ABI: freq actual");
 static_assert(offsetof(ctl_freq_state_t, throttleReasons) == 48, "IGCL ABI: throttleReasons");
+
+// ---------------------------------------------------------------------------
+// ABI self-check helpers
+//
+// IGCL fills the structure the caller passes. If the driver's own layout is
+// larger than the one declared above, it writes past our object - that does not
+// crash, it silently reports the wrong number. A probe therefore places a
+// sentinel-filled area directly behind the structure and inspects it after the
+// call: a changed sentinel byte means the driver's layout differs from ours.
+// ---------------------------------------------------------------------------
+
+template <typename Struct>
+struct IgclProbe
+{
+    Struct  value;
+    uint8_t slack[64];
+};
+
+/// Fill everything with the sentinel, then restore the two input fields an
+/// ordinary call would carry, so the probe looks like a normal call to the
+/// driver.
+template <typename Struct>
+inline void PrepareIgclProbe(IgclProbe<Struct>& probe)
+{
+    memset(&probe, 0xAB, sizeof(probe));
+    probe.value.Size    = sizeof(Struct);
+    probe.value.Version = 0;
+}
+
+/// True when the driver touched the area behind our structure.
+template <typename Struct>
+inline bool IgclProbeWrittenPast(const IgclProbe<Struct>& probe)
+{
+    for (size_t i = 0; i < sizeof(probe.slack); ++i)
+    {
+        if (probe.slack[i] != 0xAB)
+            return true;
+    }
+    return false;
+}
 
 #endif // IGCL_MIN_H

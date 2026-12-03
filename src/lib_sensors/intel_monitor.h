@@ -94,6 +94,9 @@ private:
         ctl_device_adapter_handle_t handle = nullptr;
         std::string name;
         bool     integrated = false;
+        // Driver version reported by IGCL (encoded by the driver, printed as
+        // is in the ABI diagnostics).
+        uint64_t driverVersion = 0;
         // PCI device ID from IGCL, used to pair the adapter with the DXGI one
         // (DXGI does not report a PCI address).
         unsigned pciDeviceId = 0;
@@ -144,6 +147,11 @@ private:
     bool InitAdapters();
     /// Metrics of the IGCL adapters, appended to out.
     void CollectIgcl(std::vector<GpuMetrics>& out);
+    /// One-shot ABI self-check, part of the startup diagnostics: probes the
+    /// sized getters with the structures of igcl_min.h and reports whether the
+    /// driver wrote past them or rejected our Size - the two symptoms of an IGCL
+    /// revision whose layout no longer matches the local declarations.
+    void AbiSelfCheck();
     /// Name/VRAM of one adapter from DXGI. DXGI reports no PCI address, so the
     /// pairing goes the way the AMD path does it: by ordinal among the Intel
     /// adapters when both vendor lists have the same size, otherwise by the PCI
@@ -156,6 +164,9 @@ private:
     HMODULE          m_hDxgi       = nullptr;
     IDXGIFactory1*   m_dxgiFactory = nullptr;
     ctl_api_handle_t m_api         = nullptr;
+    // IGCL implementation version the DLL reported during ctlInit.
+    unsigned         m_implMajor   = 0;
+    unsigned         m_implMinor   = 0;
     std::vector<Adapter> m_adapters;
     // One-shot diagnostics: what the driver actually gave us. Written and read
     // only by the poll thread (GpuMonitor::Collect), no mutex needed.
