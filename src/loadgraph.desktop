@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=LoadGraph
+GenericName=Hardware monitor
+GenericName[ru_RU]=Монитор оборудования
+Comment=CPU, RAM, GPU, storage and local LLM server monitor with live graphs
+Comment[ru_RU]=Графики загрузки CPU, памяти, GPU, дисков и локальных LLM-серверов
+Exec=loadgraph
+Icon=loadgraph
+Terminal=false
+Categories=System;Monitor;
+Keywords=monitor;cpu;gpu;ram;temperature;fan;llm;
+StartupNotify=false

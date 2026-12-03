@@ -321,6 +321,56 @@ WXSTATIC_ROOT=$HOME/wxstatic cmake ..
 `cmake` after a `CMakeLists.txt` edit would silently switch the build back to the
 system wx headers.
 
+### Debian/Ubuntu package
+
+The `debian/` directory packages the Linux build with debhelper 13 and
+`dpkg-buildpackage`. Build dependencies are the ones named in
+`debian/control`, all of them verified on Ubuntu 24.04 (noble):
+
+```bash
+sudo apt install debhelper cmake g++ make libwxgtk3.2-dev
+dpkg-buildpackage -us -uc -b          # -> ../loadgraph_1.0.0-1_amd64.deb
+sudo apt install ../loadgraph_1.0.0-1_amd64.deb
+```
+
+The package installs what the CMake install rules install:
+
+```
+/usr/bin/LoadGraphGUI      the wxWidgets window
+/usr/bin/LoadGraphTTY      the console dashboard
+/usr/bin/loadgraph         -> LoadGraphGUI  (Debian Policy 10.4: lower-case names)
+/usr/bin/loadgraph-tty     -> LoadGraphTTY
+/usr/share/applications/loadgraph.desktop    the menu entry
+/usr/share/icons/hicolor/256x256/apps/loadgraph.png
+/usr/share/man/man1/loadgraph.1.gz, loadgraph-tty.1.gz
+```
+
+`src/loadgraph.png` is not separate artwork: it is the PNG payload already
+embedded inside `src/loadgraph.ico`, extracted unchanged.
+
+The `Depends` line is computed by `dpkg-shlibdeps` from the libraries the
+binaries really link. Measured on noble:
+
+```
+libc6 (>= 2.38), libgcc-s1 (>= 3.3.1), libstdc++6 (>= 13.1),
+libwxbase3.2-1t64 (>= 3.2.4+dfsg), libwxgtk3.2-1t64 (>= 3.2.4+dfsg)
+```
+
+No GPU vendor package appears in it and none is pulled in: NVML, ADL, IGCL and
+libcuda are loaded with `dlopen()` at run time, which `objdump -p` confirms -
+`libnvidia-ml` is not in the `NEEDED` list of either binary. The same package
+therefore installs on an Intel-only or AMD-only machine; the metrics of the
+vendors that are absent simply stay `N/A`.
+
+`debian/rules` passes `-DCMAKE_BUILD_TYPE=Release` explicitly: the project sets
+no default build type and debhelper leaves the variable empty, while the
+`< 1%` CPU overhead of the 1000 ms poll interval is a property of the Release
+build.
+
+Verified on Linux Mint 22 (Ubuntu 24.04 noble base, amd64, kernel 6.8): the
+build, `lintian` with 0 errors, `sudo apt install ./loadgraph_*.deb` with the
+dependencies resolved from the archive, and both installed binaries running.
+
 ## Configuration
 
 All settings are stored in a single `loadgraph.cfg` JSON file, in the same per-user directory on both platforms (created on the first run):

@@ -1,0 +1,17 @@
+loadgraph (1.0.0-1) noble; urgency=medium
+
+  * First Debian packaging: the wxWidgets window installs as
+    /usr/bin/LoadGraphGUI and the full-screen console build as
+    /usr/bin/LoadGraphTTY, both from CMake install rules, with short
+    lower-case names loadgraph and loadgraph-tty.
+  * Menu entry and a 256x256 hicolor icon for the desktop build (the PNG
+    that is already embedded in src/loadgraph.ico).
+  * No GPU vendor library is linked at build time: NVML, ADL, IGCL and
+    libcuda are loaded at run time, so the package installs and starts on a
+    machine without any of them and reports those metrics as N/A.
+  * Runtime dependencies are computed by dpkg-shlibdeps, not written by hand.
+  * Intel GPU utilization on Linux reads the i915/xe driver PMU, which the
+    kernel restricts with perf_event_paranoid; the application never asks for
+    elevated rights, so that metric shows N/A in an ordinary run.
+
+ -- Sergey Andyk <asvzzz@narod.ru>  Thu, 03 Dec 2026 20:50:56 +0700

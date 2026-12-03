@@ -1,0 +1,30 @@
+Source: loadgraph
+Section: utils
+Priority: optional
+Maintainer: Sergey Andyk <asvzzz@narod.ru>
+Build-Depends: debhelper-compat (= 13),
+               cmake,
+               g++,
+               make,
+               libwxgtk3.2-dev
+Standards-Version: 4.7.0
+Homepage: https://github.com/asvzzzz/LoadGraph
+Rules-Requires-Root: no
+
+Package: loadgraph
+Architecture: amd64
+Depends: ${shlibs:Depends}, ${misc:Depends}
+Description: hardware and local LLM server monitor with live graphs
+ LoadGraph polls the CPU, RAM, storage, GPUs and the local LLM inference
+ servers once a second and draws them as Windows 11 style graphs.  Two
+ interfaces are provided: a wxWidgets window (LoadGraphGUI) and a
+ full-screen text dashboard (LoadGraphTTY).  Both can serve the same
+ numbers over a built-in HTTP server with a web dashboard.
+ .
+ GPU metrics come from the interfaces the system already has - NVML for
+ NVIDIA, sysfs for AMD, the i915/xe driver for Intel - all of them loaded at
+ run time, so no vendor driver is required to install the package.  A metric
+ that the driver or the kernel does not provide is reported as N/A instead
+ of being estimated: an integrated Intel GPU has no hwmon device at all, and
+ its utilization lives in the driver PMU, which perf_event_paranoid closes
+ to unprivileged processes.

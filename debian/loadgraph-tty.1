@@ -1,0 +1,57 @@
+.TH LOADGRAPH-TTY 1 "2026-12-03" "LoadGraph 1.0.0" "User Commands"
+.SH NAME
+loadgraph-tty \- full-screen hardware monitor for a text terminal
+.SH SYNOPSIS
+.B loadgraph-tty
+.RI [ -port\  N ]
+.RI [ -h \ | \ --help ]
+.SH DESCRIPTION
+.B loadgraph-tty
+is the console build of LoadGraph: the same monitors as the window build,
+drawn with ANSI escapes in a terminal, refreshed once a second.  Press
+.B Q
+to quit;
+.B SIGINT
+and
+.B SIGTERM
+are handled as a normal shutdown, so
+.B kill
+and Ctrl+C still close the log properly.
+.PP
+The program requests no elevated rights.  Metrics that the driver or the
+kernel do not provide are printed as
+.BR N/A :
+an integrated Intel GPU has no hwmon device at all, and Intel GPU utilization
+lives in the
+.B i915
+or
+.B xe
+driver PMU, which
+.B perf_event_paranoid
+closes to unprivileged processes.  GPU vendor libraries are loaded at run
+time, so the build starts on a machine without any GPU.
+.SH OPTIONS
+.TP
+.BI "\-port " N
+Serve the web dashboard on port
+.I N
+instead of the port from the configuration file.
+.TP
+.BR \-h ", " \-\-help
+Print the usage line and exit.
+.SH FILES
+.TP
+.I ~/.config/loadgraph/loadgraph.cfg
+shared with the window build
+.TP
+.I ~/.config/loadgraph/loadgraph_tty.log
+text log of this build, truncated on every start, so both builds can run at
+the same time without fighting over one file
+.TP
+.I ~/.config/loadgraph/loadgraph.jsonl
+metric snapshots every 5 seconds, written only with
+.B "log_file": true
+.SH SEE ALSO
+.BR loadgraph (1)
+.SH AUTHORS
+Sergey Andyk <asvzzz@narod.ru>.

@@ -1,0 +1,14 @@
+#!/usr/bin/make -f
+# Packaging of LoadGraph for Debian/Ubuntu: debhelper sequencer driving the
+# project's own CMake build, install rules and file mapping.
+
+export DEB_BUILD_MAINT_OPTIONS = hardening=+all
+
+%:
+	dh $@
+
+# The build type must be set explicitly: debhelper's cmake sequence leaves
+# CMAKE_BUILD_TYPE empty, and the polling overhead of this application
+# (< 1% CPU at a 1000 ms interval) was measured on the Release build.
+override_dh_auto_configure:
+	dh_auto_configure -- -DCMAKE_BUILD_TYPE=Release

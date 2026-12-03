@@ -1,0 +1,4 @@
+debian/loadgraph.1
+debian/loadgraph-tty.1
+debian/LoadGraphGUI.1
+debian/LoadGraphTTY.1

@@ -171,11 +171,20 @@ endif()
 # ============================================================================
 # Common libraries (shared by all targets).
 # ============================================================================
-find_library(NVML_LIB nvidia-ml PATHS /usr/lib/x86_64-linux-gnu /usr/local/cuda/lib64 /usr/lib)
-if(NVML_LIB)
-    message(STATUS "Found NVML: ${NVML_LIB}")
-else()
-    message(STATUS "NVML not found - GPU monitoring unavailable on this system")
+# NVML is loaded at run time with dlopen() (gpu_monitor_linux.cpp,
+# gpu_proc_monitor.cpp), so it must NOT be linked: a DT_NEEDED entry on
+# libnvidia-ml.so.1 would make the binary unstartable on a machine without the
+# NVIDIA driver and would make dpkg-shlibdeps fail on a vendor library it has
+# no dependency information for.  The lookup below is only a configure-time
+# notice about what this machine currently offers; on Windows the library is
+# nvml.dll, found by the loader at run time, so there is nothing to look for.
+if(NOT WIN32)
+    find_library(NVML_LIB nvidia-ml PATHS /usr/lib/x86_64-linux-gnu /usr/local/cuda/lib64 /usr/lib)
+    if(NVML_LIB)
+        message(STATUS "Found NVML: ${NVML_LIB} (loaded at run time, not linked)")
+    else()
+        message(STATUS "No NVML at configure time - NVIDIA GPUs are still detected at run time if the driver appears later")
+    endif()
 endif()
 
 # ============================================================================
@@ -408,9 +417,6 @@ else()
     )
     target_compile_options(LoadGraphGUI PRIVATE ${wxWidgets_COMPILE_OPTIONS} -Wall -Wextra -Wpedantic)
     target_link_options(LoadGraphGUI PRIVATE ${wxWidgets_LINK_OPTIONS})
-    if(NVML_LIB)
-        target_link_libraries(LoadGraphGUI ${NVML_LIB})
-    endif()
 
     set_target_properties(LoadGraphGUI PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
@@ -459,9 +465,6 @@ else()
         loadgraph_http
         pthread dl
     )
-    if(NVML_LIB)
-        target_link_libraries(LoadGraphTTY ${NVML_LIB})
-    endif()
     set_target_properties(LoadGraphTTY PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
     )
@@ -486,4 +489,21 @@ if(UNIX AND NOT APPLE)
         WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
         COMMENT "Running LoadGraphTTY under Valgrind (output: bin/log_tty.log)"
     )
+endif()
+
+# ============================================================================
+# Install rules.  Only Linux installs anything: the Windows deployment is the
+# single-file build copied next to loadgraph.cfg, and nothing under C:\ is
+# touched.  The Debian/Ubuntu package (debian/) is built from these rules, so
+# "cmake --install" and the package always agree on what is installed.
+#
+# The binaries keep their target names in ${CMAKE_INSTALL_PREFIX}/bin and the
+# package adds the lower-case names (loadgraph, loadgraph-tty) as links, per
+# Debian Policy 10.4.  Renaming the targets themselves is deliberately not
+# done: the valgrind and test scripts above reference bin/LoadGraphGUI.
+# ============================================================================
+if(UNIX AND NOT APPLE)
+    install(TARGETS LoadGraphGUI LoadGraphTTY RUNTIME DESTINATION bin)
+    install(FILES src/loadgraph.desktop DESTINATION share/applications)
+    install(FILES src/loadgraph.png DESTINATION share/icons/hicolor/256x256/apps)
 endif()

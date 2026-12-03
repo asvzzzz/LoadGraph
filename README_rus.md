@@ -319,6 +319,55 @@ WXSTATIC_ROOT=$HOME/wxstatic cmake ..
 явно удаляется устаревшая запись `WX_CONFIG_EXECUTABLE` — без этого повторный `cmake`
 после правки `CMakeLists.txt` незаметно вернул бы сборку на заголовки системного wx.
 
+### Пакет для Debian/Ubuntu
+
+Каталог `debian/` собирает Linux-сборку в deb-пакет средствами debhelper 13 и
+`dpkg-buildpackage`. Зависимости сборки перечислены в `debian/control` и все они
+проверены на Ubuntu 24.04 (noble):
+
+```bash
+sudo apt install debhelper cmake g++ make libwxgtk3.2-dev
+dpkg-buildpackage -us -uc -b          # -> ../loadgraph_1.0.0-1_amd64.deb
+sudo apt install ../loadgraph_1.0.0-1_amd64.deb
+```
+
+В пакет попадает ровно то, что описано установочными правилами CMake:
+
+```
+/usr/bin/LoadGraphGUI      окно wxWidgets
+/usr/bin/LoadGraphTTY      консольный дашборд
+/usr/bin/loadgraph         -> LoadGraphGUI  (Debian Policy 10.4: имена в нижнем регистре)
+/usr/bin/loadgraph-tty     -> LoadGraphTTY
+/usr/share/applications/loadgraph.desktop   пункт меню
+/usr/share/icons/hicolor/256x256/apps/loadgraph.png
+/usr/share/man/man1/loadgraph.1.gz, loadgraph-tty.1.gz
+```
+
+`src/loadgraph.png` — это не отдельная графика: тот же PNG, который уже вложен
+внутрь `src/loadgraph.ico`, извлечённый без изменений.
+
+Строка `Depends` считается `dpkg-shlibdeps` по тем библиотекам, которые бинарники
+действительно линкуют. Замер на noble:
+
+```
+libc6 (>= 2.38), libgcc-s1 (>= 3.3.1), libstdc++6 (>= 13.1),
+libwxbase3.2-1t64 (>= 3.2.4+dfsg), libwxgtk3.2-1t64 (>= 3.2.4+dfsg)
+```
+
+Пакетов вендоров GPU в ней нет и они не подтягиваются: NVML, ADL, IGCL и libcuda
+загружаются через `dlopen()` во время выполнения, что подтверждает `objdump -p` —
+`libnvidia-ml` отсутствует в списке `NEEDED` обоих бинарников. Поэтому один и тот
+же пакет ставится на машину только с Intel или только с AMD: метрики отсутствующих
+вендоров просто остаются `N/A`.
+
+В `debian/rules` явно передаётся `-DCMAKE_BUILD_TYPE=Release`: проект не задаёт
+тип сборки по умолчанию, а debhelper оставляет эту переменную пустой, тогда как
+потребление CPU `< 1%` при интервале опроса 1000 мс — свойство именно Release-сборки.
+
+Проверено на Linux Mint 22 (база Ubuntu 24.04 noble, amd64, ядро 6.8): сборка,
+`lintian` без ошибок, `sudo apt install ./loadgraph_*.deb` с разрешением
+зависимостей из архива и запуск обоих установленных бинарников.
+
 ## Конфигурация
 
 Все настройки хранятся в одном файле `loadgraph.cfg` формата JSON, в одном и том же пользовательском каталоге на обеих платформах (создаётся при первом запуске):

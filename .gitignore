@@ -10,6 +10,20 @@ cmake_install.cmake
 CMakeCache.txt
 CMakeFiles/
 
+# Debian packaging output (dpkg-buildpackage)
+obj-*/
+debian/loadgraph/
+debian/.debhelper/
+debian/files
+debian/*.substvars
+debian/*.debhelper.log
+*.deb
+*.ddeb
+*.buildinfo
+*.changes
+*.dsc
+*.tar.xz
+
 # Logs
 *.log
 

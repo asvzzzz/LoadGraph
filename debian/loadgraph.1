@@ -1,0 +1,102 @@
+.TH LOADGRAPH 1 "2026-12-03" "LoadGraph 1.0.0" "User Commands"
+.SH NAME
+loadgraph \- hardware and local LLM server monitor with live graphs
+.SH SYNOPSIS
+.B loadgraph
+.RI [ -h \ | \ --help ]
+.SH DESCRIPTION
+.B loadgraph
+is the wxWidgets window of LoadGraph.  It polls the CPU, RAM, storage, GPUs
+and the local LLM inference servers once a second and draws every series as a
+graph with the current value next to it.
+.PP
+The program requests no elevated rights.  A metric that the driver or the
+kernel does not provide is shown as
+.B N/A
+rather than estimated: an integrated Intel GPU has no hwmon device at all, so
+its temperature, fan and power are
+.BR N/A ,
+and its utilization, which lives in the
+.B i915
+or
+.B xe
+driver PMU, is
+.B N/A
+unless the process has
+.B CAP_PERFMON
+granted outside the application.  GPU vendor libraries (NVML, ADL, IGCL) are
+loaded at run time, so no vendor driver is required to start the program.
+.SH OPTIONS
+.TP
+.BR \-h ", " \-\-help
+Print the usage line and exit.
+.SH CONFIGURATION
+The configuration is a JSON file that the program rewrites on exit, so it can
+be edited while the program is not running:
+.TP
+.I ~/.config/loadgraph/loadgraph.cfg
+The environment variable
+.I $XDG_CONFIG_HOME
+is honoured.  Known keys are
+.BR http_port ,
+.BR http_enabled ,
+.BR http_bind ,
+.BR http_hosts ,
+.BR http_user ,
+.BR http_pass ,
+.BR http_auth ,
+.BR http_log ,
+.BR llm_enabled ,
+.BR llm_auto ,
+.BR llm_ports ,
+.BR llm_api_key ,
+.BR log_file ,
+.BR superio_fan ,
+.BR superio_fan_channel ,
+.BR superio_warn_ok ,
+.BR view_menu ,
+.BR window_x ,
+.BR window_y ,
+.BR window_w ,
+.BR window_h ,
+and the
+.B colors
+and
+.B backgrounds
+objects.
+.SH FILES
+.TP
+.I ~/.config/loadgraph/loadgraph.cfg
+settings, rewritten on exit
+.TP
+.I ~/.config/loadgraph/loadgraph.log
+text log, truncated on every start
+.TP
+.I ~/.config/loadgraph/loadgraph.jsonl
+metric snapshots every 5 seconds, written only with
+.B "log_file": true
+.PP
+The built-in HTTP server is off unless the configuration turns it on
+.RB ( http_enabled ", default " false ).
+When it is on it serves the dashboard at
+.B /
+and the same numbers as JSON at
+.BR /api/metrics ,
+on
+.B http_port
+(default 9115), protected by HTTP Basic authentication
+.RB ( http_user / http_pass )
+when
+.B http_auth
+is true.
+.SH SIGNALS
+On Linux
+.BR SIGINT ", " SIGTERM " and " SIGHUP
+are handled as a normal window close, so the configuration is saved and the
+sensor threads are stopped;
+.B kill
+is therefore a clean shutdown.
+.SH SEE ALSO
+.BR loadgraph-tty (1)
+.SH AUTHORS
+Sergey Andyk <asvzzz@narod.ru>.
