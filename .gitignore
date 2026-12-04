@@ -17,6 +17,8 @@ debian/.debhelper/
 debian/files
 debian/*.substvars
 debian/*.debhelper.log
+# collected build artifacts (Windows exes, Linux binaries, .deb)
+inst/
 *.deb
 *.ddeb
 *.buildinfo

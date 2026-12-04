@@ -1,3 +1,25 @@
+loadgraph (1.0.0-3) noble; urgency=medium
+
+  * LLM monitor: when a vendor keeps its serving key in a file that is missing
+    or empty (measured: Strata left a 0 byte ~/.strata/data/state.json, so its
+    key existed only in the config of the client talking to it), the token is
+    also read from a local OpenAI-compatible client config, matched to the
+    probed port by its baseURL.  A port that no key source can unlock is now
+    explained once in the log instead of staying invisible without a reason.
+  * The LLM GPU chart can no longer sit below the GPU percentage that a server
+    row shows in the same frame (both the window build and the web dashboard).
+  * loadgraph.cfg: a leading UTF-8 byte order mark is skipped and mentioned in
+    the log rather than treated as a parse error.  An editor that saves "UTF-8
+    with BOM" used to lose every setting at once: the log said only
+    "loadgraph.cfg: expected {" and the application continued on built-in
+    defaults - HTTP server off, default colors and window geometry.
+  * These binaries also carry the Windows tachometer decode fix (the NCT679x
+    fan registers hold RPM, which only affects the Windows build), the LLM GPU
+    strip rule above and the config change, so the package matches the source
+    it is built from.
+
+ -- Sergey Andyk <asvzzz@narod.ru>  Fri, 04 Dec 2026 22:31:01 +0700
+
 loadgraph (1.0.0-2) noble; urgency=medium
 
   * debian/copyright: the Format field pointed at a URL that does not exist.
