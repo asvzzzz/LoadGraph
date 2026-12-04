@@ -1174,17 +1174,19 @@ void MainFrame::OnTimer(wxTimerEvent&)
 		for (const auto& l : llms)
 		{
 			if (l.genTokPerSec >= 0.0) { sumGen += l.genTokPerSec; anyRate = true; }
-			if (l.gpuByAdapter.empty())
-			{
-				if (l.gpuPct >= 0.0)
-				{
-					if (flatGpu < 0.0) flatGpu = 0.0;
-					flatGpu += l.gpuPct;
-				}
-			}
-			else
+			if (!l.gpuByAdapter.empty())
 			{
 				for (const auto& a : l.gpuByAdapter) gpuAd[a.first] += a.second;
+			}
+			// The row itself reads this number, so the chart must never sit
+			// below it: a server whose per-adapter map arrived empty (attribution
+			// not resolved yet, or a source that has none) still has a value to
+			// plot. The fallback keeps the maximum of the rows rather than their
+			// sum, which is what kept the panel inside its 0..100 scale.
+			if (l.gpuPct >= 0.0)
+			{
+				if (flatGpu < 0.0) flatGpu = 0.0;
+				if (l.gpuPct > flatGpu) flatGpu = l.gpuPct;
 			}
 			if (!info.empty()) info += "\n";
 			info += wxString::FromUTF8(l.kind.c_str())

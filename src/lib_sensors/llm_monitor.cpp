@@ -440,6 +440,7 @@ void LlmMonitor::Collect()
                 st.cachedCtx = 0;
                 st.ctxMs = 0;
                 st.pidMs = 0;
+                st.authLogged = false;
                 st.rateMs = 0;
                 // The counter baseline belongs to this server instance: a
                 // different server on the same port restarts the counters, and
@@ -1141,6 +1142,84 @@ std::vector<int> LlmMonitor::ListLoopbackListenPorts()
     return out;
 }
 
+// Pairs the keys stored by an OpenAI-compatible client with the loopback ports
+// they address. A server normally keeps its serving key in a file of its own,
+// but that file can be missing or truncated - measured on this machine: Strata
+// left a 0 byte ~/.strata/data/state.json after a run, so its key existed only
+// in the config of the client that talks to it, and the server stayed invisible
+// for that reason. The client config names both the URL and the key, so it can
+// fill that gap. It is scanned tolerantly instead of parsed: the file may be
+// JSONC, and the order of members inside one provider entry is not defined, so
+// every "baseURL" is paired with the nearest "apiKey" that follows it.
+static void AppendClientConfigKeys(const std::vector<int>& ports,
+                                   std::vector<std::pair<int, std::string>>& out)
+{
+    const std::string home = HomeDir();
+    if (home.empty()) return;
+
+    static const char* const kClientConfigs[] = {
+        "/.config/opencode/opencode.json",
+        "/.config/opencode/opencode.jsonc",
+    };
+    static const char* const kLoopbackHosts[] = { "127.0.0.1:", "localhost:" };
+
+    for (const char* const rel : kClientConfigs)
+    {
+        std::string body;
+        if (!ReadFileBounded(home + rel, body, 256 * 1024)) continue;
+
+        size_t at = 0;
+        while ((at = body.find("\"baseURL\"", at)) != std::string::npos)
+        {
+            const size_t keyLen = 9; // strlen("\"baseURL\"")
+            std::string url;
+            if (!JsonFindString(body, "baseURL", url, at))
+            {
+                at += keyLen;
+                continue;
+            }
+            at += keyLen;
+
+            // Only a loopback URL can name a port this monitor probes.
+            int port = 0;
+            for (const char* const host : kLoopbackHosts)
+            {
+                const size_t p = url.find(host);
+                if (p == std::string::npos) continue;
+                const char* cp = url.c_str() + p + strlen(host);
+                char* end = nullptr;
+                const long v = strtol(cp, &end, 10);
+                if (end != cp && v > 0 && v <= 65535) port = static_cast<int>(v);
+                break;
+            }
+            if (port < 1024) continue;
+            if (std::find(ports.begin(), ports.end(), port) == ports.end())
+                continue;
+
+            bool covered = false;
+            for (const auto& kv : out)
+                if (kv.first == port) { covered = true; break; }
+            if (covered) continue;
+
+            // The nearest key after this URL. A "{env:NAME}" placeholder is not
+            // a key, and anything with whitespace or control characters is junk.
+            std::string key;
+            if (!JsonFindString(body, "apiKey", key, at)) continue;
+            if (key.size() < 8 || key.size() > 256 || key[0] == '{') continue;
+            bool clean = true;
+            for (char c : key)
+            {
+                if (static_cast<unsigned char>(c) <= 0x20 || c == 0x7f)
+                {
+                    clean = false;
+                    break;
+                }
+            }
+            if (clean) out.emplace_back(port, key);
+        }
+    }
+}
+
 void LlmMonitor::RefreshAutoKeys(long long nowMs, bool force)
 {
     // `force` skips the cadence: used right after a sweep found an auth-walled
@@ -1180,18 +1259,24 @@ void LlmMonitor::RefreshAutoKeys(long long nowMs, bool force)
             if (ok) strataKey = k;
         }
     }
-    if (strataKey.empty()) return;
-
-    // Map the key onto every probed port whose listener runs from the
-    // vendor's install tree (.../Programs/Strata/node/node.exe etc.).
-    for (const auto& kv : m_state)
+    if (!strataKey.empty())
     {
-        if (kv.second.pid <= 0) continue;
-        std::string path = kv.second.pidName;
-        for (char& c : path) if (c == '\\') c = '/';
-        if (CiContains(path, "/strata/"))
-            m_autoKeys.emplace_back(kv.first, strataKey);
+        // Map the key onto every probed port whose listener runs from the
+        // vendor's install tree (.../Programs/Strata/node/node.exe etc.).
+        for (const auto& kv : m_state)
+        {
+            if (kv.second.pid <= 0) continue;
+            std::string path = kv.second.pidName;
+            for (char& c : path) if (c == '\\') c = '/';
+            if (CiContains(path, "/strata/"))
+                m_autoKeys.emplace_back(kv.first, strataKey);
+        }
     }
+
+    // Whatever the vendors did not publish themselves: the keys of a local
+    // client config, matched to the probed ports by their URL. A port already
+    // covered above keeps the vendor's own key.
+    AppendClientConfigKeys(m_ports, m_autoKeys);
 }
 
 std::string LlmMonitor::ApiKeyForPort(int port) const
@@ -1722,12 +1807,25 @@ void LlmMonitor::ProbePort(int port, PortState& st)
                     st.hadServer = true;
                 }
             }
+            if (!st.hadServer && !st.authLogged)
+            {
+                // A port behind an auth wall nothing can unlock is otherwise
+                // silent: it is probed every few seconds and never becomes a
+                // row. Say why, once per port until the state changes.
+                st.authLogged = true;
+                LOGI("LLM: port %d answers 401 and no key unlocks it (listener %s). "
+                     "No vendor key file and no client config key matched it, so the "
+                     "server stays unlisted until llm_api_key carries \"<port>:<key>\".",
+                     port, st.pidName.empty() ? "unknown process"
+                                              : st.pidName.c_str());
+            }
         }
     }
 
     // Remember who answered so the next cycle starts at that endpoint, and
     // forget it when nothing matched - that port needs the whole chain again.
     st.kindHint = st.hadServer ? m.kind : std::string();
+    if (st.hadServer || !st.sawAuthWall) st.authLogged = false;
 
     m.alive = st.hadServer;
     st.info = std::move(m);

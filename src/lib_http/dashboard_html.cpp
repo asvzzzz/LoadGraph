@@ -669,8 +669,15 @@ function updateLlm(d) {
           hasAd = true;
           for (var k in ad) if (Object.prototype.hasOwnProperty.call(ad, k))
               gpuAd[k] = (gpuAd[k] || 0) + ad[k];
-      } else if (arr[i].gpu_percent >= 0) {
-          gpuFlat = (gpuFlat < 0 ? 0 : gpuFlat) + arr[i].gpu_percent;
+      }
+      // The row label prints gpu_percent, so the strip must never sit below it:
+      // a server can carry a per-adapter map that is empty or not resolved yet.
+      // The fallback keeps the maximum of the rows rather than their sum, which
+      // is what holds the strip inside its 0..100 scale (the same rule the GUI
+      // chart follows).
+      if (arr[i].gpu_percent >= 0) {
+          if (gpuFlat < 0) gpuFlat = 0;
+          if (arr[i].gpu_percent > gpuFlat) gpuFlat = arr[i].gpu_percent;
       }
       if (arr[i].gen_tok_s >= 0) {
           tokSum += arr[i].gen_tok_s; anyRate = true;

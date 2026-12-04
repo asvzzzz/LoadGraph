@@ -164,6 +164,10 @@ private:
         // HTTP 401: an auth wall. It keeps owner-pid resolution running
         // for unidentified ports so the vendor key map can unlock them.
         bool                 sawAuthWall = false;
+        // Set once an auth wall has been explained in the log, so a port that
+        // no key source can unlock says why once instead of once per probe.
+        // Cleared when the port becomes a server or stops answering 401.
+        bool                 authLogged  = false;
         // Vendor identified on the previous cycle ("llama-server", "ollama",
         // "lmstudio", "strata"), empty = not classified. ProbePort starts its
         // chain at that vendor's endpoint while the classification holds, so a
