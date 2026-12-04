@@ -435,6 +435,20 @@ AppConfig LoadAppConfig()
             if (c == '\0') c = ' ';
     }
 
+    // A UTF-8 byte order mark is what several Windows editors add by default. It
+    // is not part of the JSON, and a file that is otherwise perfectly valid used
+    // to fail here with "expected {", which silently loses every setting at once
+    // (the application then runs on defaults: no HTTP server, no fan probe).
+    // Skip it and say so in the log.
+    if (data.size() >= 3 &&
+        static_cast<unsigned char>(data[0]) == 0xEF &&
+        static_cast<unsigned char>(data[1]) == 0xBB &&
+        static_cast<unsigned char>(data[2]) == 0xBF)
+    {
+        LOGI("loadgraph.cfg: UTF-8 BOM skipped");
+        data.erase(0, 3);
+    }
+
     // Parse top-level object.
     const char* p = data.c_str();
     SkipSpaces(p);
