@@ -333,7 +333,7 @@ static int ReadSuperIoFanRpm(uint16_t base, bool verbose, int forcedChannel);
 // A single WMI round trip per 30 s is unmeasurable for the CPU budget and lets
 // a LibreHardwareMonitor instance started after LoadGraph fill the fan row.
 static constexpr int kWmiRetryTicks = 30;
-// Re-read period of the Super I/O fan counters in polling ticks.
+// Re-read period of the Super I/O fan tachometers in polling ticks.
 static constexpr int kSuperIoRefreshTicks = 1;
 
 void CpuMonitor::Collect()
@@ -773,12 +773,14 @@ void CpuMonitor::SetSuperIoFanChannel(int channel)
 // chip keeps running exactly the way the firmware configured it.
 // ----------------------------------------------------------------------------
 
-// Device IDs of the chips whose tachometers use the 13 bit counters decoded
-// below. The ID is read from config registers 0x20/0x21 and masked with 0xFFF8,
-// because the low 3 bits carry a stepping revision. LibreHardwareMonitor lists
-// these parts as id/revision pairs (LpcIO); collapsing a pair into the masked
-// ID is also what makes a board that reports revision 0x20 for an NCT6793D
-// match, while the strict pair table of that project does not.
+// Device IDs of the chips whose tachometers are decoded below. The ID is read
+// from config registers 0x20/0x21 and masked with 0xFFF8, because the low 3
+// bits carry a stepping revision. LibreHardwareMonitor lists these parts as
+// id/revision pairs (LpcIO); collapsing a pair into the masked ID is also what
+// makes a board that reports revision 0x20 for an NCT6793D match, while the
+// strict pair table of that project does not. Every chip in this list belongs to
+// the group that the Linux nct6775 driver assigns fan_from_reg_rpm, i.e. the one
+// whose tachometer registers already hold revolutions per minute.
 struct NctChip { unsigned int id; const char* name; };
 static constexpr NctChip kNct679xChips[] = {
     { 0xC560u, "NCT6779D" },
@@ -793,14 +795,16 @@ static constexpr NctChip kNct679xChips[] = {
 };
 
 // Nuvoton parts that are recognized here but deliberately not decoded, so the
-// log can name the chip instead of calling it unknown: the NCT668x keep their
-// monitor registers behind an EC page interface rather than the banked index
-// and data window, the NCT6771F and NCT6776F report RPM in 16 bit registers
-// instead of a counter, the NCT610XD maps its tachometers elsewhere, and the
-// NCT6701D reads its source registers in another order. These entries are
-// matched on the full id/revision pair, before the mask is applied, because
-// 0xD8/0x06 (NCT6701D) and 0xD8/0x02 (NCT6799D) collapse to the same masked
-// value. Pairs are taken from the identification table of that project.
+// log can name the chip instead of calling it unknown. Each of them needs
+// something the decoder below does not provide: the NCT668x keep their monitor
+// registers behind an EC page interface rather than the banked index and data
+// window, the NCT610XD maps its tachometers to other registers, the NCT6701D
+// reads its source registers in another order, and the 0xB470 and 0xC330 parts
+// store a tachometer period instead of a speed - the Linux nct6775 driver gives
+// them fan_from_reg16 and fan_from_reg13, which divide the register into a clock
+// and, for the first one, apply a programmable fan divisor. Pairs are matched
+// on the full id/revision pair, before the mask is applied, because 0xD8/0x06
+// (NCT6701D) and 0xD8/0x02 (NCT6799D) collapse to the same masked value.
 static constexpr NctChip kNctOtherChips[] = {
     { 0xB470u, "NCT6771F" },
     { 0xC330u, "NCT6776F" },
@@ -847,35 +851,39 @@ static constexpr uint8_t  kNctBankReg     = 0x4E;
 static constexpr uint16_t kNctVendorIdHigh = 0x804F;
 static constexpr uint16_t kNctVendorIdLow  = 0x004F;
 static constexpr int      kNuvotonVendorId = 0x5CA3;
-// 13 bit fan tachometer counters of the NCT679x family: 16 bit little endian
-// words - the LSB sits at the even address, the MSB one byte above. There is
-// no channel at 0x4CC; fan7 lives at 0x4CE. The map matches NCT6779_REG_FAN
-// of the Linux nct6775 driver, which the whole NCT6779D/6791D/6792D/6793D/
-// 6795D group uses. Fan 1 (0x4C0) is the CPU fan header on the reference
-// design of this chip family.
-static constexpr uint16_t kNctFanCountRegs[] = { 0x4C0, 0x4C2, 0x4C4, 0x4C6,
-                                                 0x4C8, 0x4CA, 0x4CE };
-// Counter bounds: a count at or above the maximum means the tachometer sees a
-// stopped fan, a count below the minimum cannot be turned into RPM. The RPM
-// bound rejects a stuck or unimplemented register, whose value would otherwise
-// stretch the chart scale.
-static constexpr unsigned int kNctMaxFanCount = 0x1FFFu;
-static constexpr unsigned int kNctMinFanCount = 0x0015u;
-static constexpr unsigned int kNctMaxFanRpm   = 15000u;
-// Lower RPM bound. The counter reaches its 0x1FFF sentinel when the gate times
-// out without tach pulses; counts just below the sentinel decode as 165..200
-// RPM and are the same "no pulses" state one tick early, so anything under this
-// bound is treated as an unusable sample instead of a very slow fan (measured
-// on this machine: 2424 channel-2 transitions ended below 300 RPM while the
-// channel otherwise sits near 900 RPM).
+// Fan tachometers of the NCT6779D/6791D/6792D/6793D/6795D/6796D/6797D/6798D and
+// 6799D group: 16 bit registers with the HIGH byte at the even address and the
+// low byte one above. That order is what the Linux nct6775 driver reads: these
+// registers are word sized there (nct6775_reg_is_word_sized() matches
+// (reg & 0xfff0) == 0x4c0) and nct6775_reg_read() builds the value as
+// (byte(reg) << 8) + byte(reg + 1). The same driver assigns this whole group
+// fan_from_reg_rpm, which returns the register unchanged - these chips store
+// revolutions per minute, not a tachometer period that has to be divided into a
+// clock. The addresses are NCT6779_REG_FAN of that driver, used by all three of
+// its nct6779 / nct6791-6797 / nct6798-6799 data blocks; there is no channel at
+// 0x4CC, fan7 lives at 0x4CE. Fan 1 (0x4C0) is the CPU fan header on the
+// reference design of this chip family.
+static constexpr uint16_t kNctFanRpmRegs[] = { 0x4C0, 0x4C2, 0x4C4, 0x4C6,
+                                               0x4C8, 0x4CA, 0x4CE };
+// A channel without tach pulses reads as 0x0000 on these chips, and a channel
+// the package does not implement reads as 0xFFFF. Neither is a speed, so both
+// are treated as an unusable sample like any other.
+static constexpr unsigned int kNctFanNoPulses = 0x0000u;
+static constexpr unsigned int kNctFanUnused   = 0xFFFFu;
+// Plausibility bounds of a board mounted fan. They only reject a register that
+// answers with a constant or a byte pair hijacked by another user of the same
+// index/data window: such a value would otherwise stretch the chart scale of
+// the whole visible window (graph_panel.cpp scales to the window maximum).
+// The lower bound also covers the very slow impeller a tachometer gate reports
+// just before it stops counting pulses altogether.
 static constexpr unsigned int kNctMinFanRpm   = 200u;
+static constexpr unsigned int kNctMaxFanRpm   = 15000u;
 // How many consecutive unusable tachometer samples may be covered by holding
-// the last accepted speed. The counter of a channel whose tach pulses went
-// silent saturates at 0x1FFF, and a torn or hijacked byte pair decodes as a
-// count implying an impossible speed; both used to be reported as 0 RPM, which
-// is how the fan row dropped to zero while the impeller was still turning.
-// One tick is 1 s, and a fan bearing has seconds of inertia, so a real stop is
-// still shown - only three seconds later.
+// the last accepted speed. A channel whose tach pulses went silent for one
+// sample, and a byte pair that was torn between the two port reads, both used
+// to be reported as 0 RPM, which is how the fan row dropped to zero while the
+// impeller was still turning. One tick is 1 s, and a fan bearing has seconds of
+// inertia, so a real stop is still shown - only three seconds later.
 static constexpr unsigned int kFanMaxStale = 3u;
 
 // Reads one config register of the LPC interface. Returns the byte value, or
@@ -1172,14 +1180,13 @@ static int NctReadByte(uint16_t base, uint16_t reg)
     return static_cast<int>(v);
 }
 
-// Decodes the fan tachometers of the monitor window the way LibreHardwareMonitor
-// and the Linux nct6775 driver do. Each channel is a little endian 16 bit word
-// (LSB at the channel register, MSB one byte above); its 13 bit counter is
-// (MSB << 5) | (LSB & 0x1F) and RPM is 1350000 / count. A sample is only
-// usable when that count lies inside the bounds above: the reference driver
-// calls both its 0xff1f sentinel and a zero counter "no data", and a count in
-// between that leaves the RPM outside [kNctMinFanRpm, kNctMaxFanRpm] is the
-// same tachometer timeout one tick early. Unusable samples never become a
+// Decodes the fan tachometers of the monitor window the way the Linux nct6775
+// driver does for this chip group. Each channel is a 16 bit register with the
+// high byte at the channel address and the low byte one above, and the value it
+// holds is already the speed in RPM (fan_from_reg_rpm in that driver), so there
+// is no clock to divide by. A sample is unusable when the register reads
+// 0x0000 (no tach pulses) or 0xFFFF (channel not implemented), or when it lies
+// outside [kNctMinFanRpm, kNctMaxFanRpm]. Unusable samples never become a
 // reported speed - the last accepted value is held for kFanMaxStale samples and
 // only then the channel reads as stopped. Channel 1 (0x4C0) is the CPU fan
 // header on the reference design of this chip family, and it is the first entry
@@ -1193,7 +1200,7 @@ static int NctReadByte(uint16_t base, uint16_t reg)
 static int ReadSuperIoFanRpm(uint16_t base, bool verbose, int forcedChannel)
 {
     static constexpr size_t kFanChannels =
-        sizeof(kNctFanCountRegs) / sizeof(kNctFanCountRegs[0]);
+        sizeof(kNctFanRpmRegs) / sizeof(kNctFanRpmRegs[0]);
 
     if (verbose)
     {
@@ -1227,70 +1234,67 @@ static int ReadSuperIoFanRpm(uint16_t base, bool verbose, int forcedChannel)
 
     for (size_t i = 0; i < kFanChannels; ++i)
     {
-        const uint16_t reg = kNctFanCountRegs[i];
-        // Little endian 16 bit word: LSB at reg, MSB at reg + 1. The two byte
-        // reads are not atomic: if the counter updates between them the word
-        // tears into a wildly wrong value (observed as 187 -> 5152 -> 187 RPM
-        // spikes). Read the MSB before and after the LSB; when it moved, take
-        // a fresh consistent pair.
-        int hi = NctReadByte(base, static_cast<uint16_t>(reg + 1));
-        int lo = NctReadByte(base, reg);
+        const uint16_t reg = kNctFanRpmRegs[i];
+        // 16 bit register with the high byte at reg and the low byte at reg + 1,
+        // which is how the word sized read of the reference driver assembles it
+        // ((byte(reg) << 8) + byte(reg + 1)). The two byte reads are not atomic:
+        // when the value updates between them the word tears into a wildly wrong
+        // number. Read the high byte before and after the low one; if it moved,
+        // take a fresh consistent pair.
+        int hi = NctReadByte(base, reg);
+        int lo = NctReadByte(base, static_cast<uint16_t>(reg + 1));
         if (hi < 0 || lo < 0)
         {
             LOGI("Super I/O: tachometer register 0x%03X read failed",
                  static_cast<unsigned int>(reg));
             return -1;
         }
-        const int hiAgain = NctReadByte(base, static_cast<uint16_t>(reg + 1));
+        const int hiAgain = NctReadByte(base, reg);
         if (hiAgain < 0)
             return -1;
         if (hiAgain != hi)
         {
             hi = hiAgain;
-            lo = NctReadByte(base, reg);
+            lo = NctReadByte(base, static_cast<uint16_t>(reg + 1));
             if (lo < 0)
                 return -1;
         }
 
-        // 13 bit counter, exactly as the nct6775 driver's fan_from_reg13:
-        // (MSB << 5) | (LSB & 0x1F).
-        const unsigned int count =
-            (static_cast<unsigned int>(hi) << 5) |
-            (static_cast<unsigned int>(lo) & 0x1Fu);
+        const unsigned int word =
+            (static_cast<unsigned int>(hi) << 8) |
+            static_cast<unsigned int>(lo);
 
-        // Decode the way the reference driver does (nct6775-core.c
-        // fan_from_reg13): 13 bit counter, RPM = 1350000 / count. That driver
-        // maps its 0xff1f sentinel and a zero counter to "no data"; the same
-        // classification here also rejects a count implying an impossible
-        // speed. "usable" separates "this sample carries no measurement" from
-        // "the fan reports 0 RPM", which the old code conflated: every rejected
-        // sample turned into a dip to zero on screen.
+        // The chips decoded here already keep the speed in the register: that is
+        // what assigning fan_from_reg_rpm in nct6775-core.c means, and that
+        // decoder returns its argument unchanged. So there is no clock constant
+        // and no divisor to apply - dividing the word by a tachometer clock, as
+        // this code used to do, turned a nearly constant fan into numbers that
+        // jumped by a factor of seven while the impeller did not move.
+        // 0x0000 (no tach pulses) and 0xFFFF (channel not implemented) are "no
+        // data", and the RPM window rejects a register that answers with an
+        // impossible constant. "usable" separates "this sample carries no
+        // measurement" from "the fan reports 0 RPM", which the old code
+        // conflated: every rejected sample turned into a dip to zero on screen.
         unsigned int val    = 0;
         bool         usable = false;
-        if (count >= kNctMinFanCount && count < kNctMaxFanCount)
+        if (word != kNctFanNoPulses && word != kNctFanUnused &&
+            word >= kNctMinFanRpm && word <= kNctMaxFanRpm)
         {
-            const unsigned int rpm = 1350000u / count;
-            if (rpm >= kNctMinFanRpm && rpm <= kNctMaxFanRpm)
-            {
-                val    = rpm;
-                usable = true;
-            }
+            val    = word;
+            usable = true;
         }
 
         if (verbose)
-            LOGI("Super I/O fan%u: count=0x%04X rpm=%u%s",
-                 static_cast<unsigned int>(i) + 1u, count, val,
+            LOGI("Super I/O fan%u: register 0x%03X = 0x%04X (%u)%s",
+                 static_cast<unsigned int>(i) + 1u,
+                 static_cast<unsigned int>(reg), word, word,
                  usable ? "" : " (no usable tachometer data)");
 
-        // Median of the last three usable samples. The tachometer of this chip
-        // is noisy in both directions on this board: the same channel keeps
-        // alternating between a period X and 2X (every other tach pulse missed -
-        // the counts behind 2096 and 4166 RPM are 644 and 324), and it also
-        // produces counts implying over 10000 RPM. Over a 240 s run the
-        // published values of channel 1 had a relative standard deviation of
-        // 0.53, which no impeller with mass can follow. The median removes the
-        // single-sample outliers and still tracks a real PWM ramp, one tick
-        // late at worst.
+        // Median of the last three usable samples. It guards against a single
+        // torn or hijacked byte pair - the index/data window is shared with any
+        // other user of the port driver - and costs at most one tick of lag on a
+        // real PWM ramp. With the register read as the speed it stores, a steady
+        // fan no longer needs anything stronger than this.
         static unsigned int s_hist[kFanChannels][3]    = { { 0 } };
         static unsigned int s_histFilled[kFanChannels] = { 0 };
         if (verbose)
@@ -1326,16 +1330,15 @@ static int ReadSuperIoFanRpm(uint16_t base, bool verbose, int forcedChannel)
         }
 
         // Plausibility filter. The index/data port window is shared: another
-        // hardware monitor using the same port driver can address it between
-        // our index write and data read, and a hijacked byte pair decodes as
-        // an impossible speed (observed: 170 -> 5152 -> 170 RPM in one
-        // second). Fans have inertia, so a change of more than 2500 RPM
-        // between two 1 s samples is not physical: keep the last accepted
-        // value and require a genuinely new level twice in a row before
-        // following it. An unusable sample is held the same way, for
-        // kFanMaxStale samples at most - after that the tachometer really is
-        // silent and the row shows N/A, which is also what a stopped fan ends
-        // up as (three seconds later than before).
+        // hardware monitor using the same port driver can address it between our
+        // index write and data read, and a hijacked byte pair then reads as an
+        // impossible speed. Fans have inertia, so a change of more than 2500 RPM
+        // between two 1 s samples is not physical: keep the last accepted value
+        // and require a genuinely new level twice in a row before following it.
+        // An unusable sample is held the same way, for kFanMaxStale samples at
+        // most - after that the tachometer really is silent and the row shows
+        // N/A, which is also what a stopped fan ends up as (three seconds later
+        // than before).
         static unsigned int s_lastGood[kFanChannels]      = { 0 };
         static bool         s_lastGoodValid[kFanChannels] = { false };
         static unsigned int s_pending[kFanChannels]       = { 0 };
@@ -1416,8 +1419,9 @@ static int ReadSuperIoFanRpm(uint16_t base, bool verbose, int forcedChannel)
             if (!s_lastValid[i] || prev == 0 || val == 0 || big)
             {
                 if (s_lastValid[i] && prev != (int)val)
-                    LOGI("Super I/O fan%u: %d -> %u RPM (count 0x%04X)",
-                         static_cast<unsigned int>(i) + 1u, prev, val, count);
+                    LOGI("Super I/O fan%u: %d -> %u RPM (register 0x%03X = %u)",
+                         static_cast<unsigned int>(i) + 1u, prev, val,
+                         static_cast<unsigned int>(reg), word);
                 s_lastRpm[i]  = static_cast<int>(val);
                 s_lastValid[i] = true;
             }
