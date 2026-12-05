@@ -1,3 +1,31 @@
+loadgraph (1.0.0-4) noble; urgency=medium
+
+  * LLM monitor (Strata): the context fill ("ctx used/total") no longer turns
+    into N/A while the server is generating - which is the moment it is the
+    interesting number.  For an engine the host did not start itself, Strata
+    describes the window only through its request log, and the newest log entry
+    carries no numbers at all while its own request runs (measured across a
+    whole completion: "state":"queued", tokensIn/tokensOut/tps null,
+    durationMs 0, phase still "idle").  The newest entry that does carry
+    numbers is used now, exactly as the host's own Monitor screen does.  The
+    scan is bounded by the requests array: the session totals published after
+    it reuse the name "tokensIn" and sum every request, which is not a window
+    fill; a response truncated before the array closes reports nothing rather
+    than a guessed value.
+  * loadgraph.cfg is now written as strict JSON.  The saved file ended with a
+    comma after its last member, so a standards-compliant parser rejected it
+    ("Illegal trailing comma before end of object") even though LoadGraph's own
+    reader tolerates that in a hand-edited file.
+  * Documented what Strata's throughput numbers mean: its "tps" counts
+    generation only (measured: a completion of 1800 tokens in 21.8 s of wall
+    time is published as 94 t/s, tokens/wall-time is 82 t/s), and while a
+    request is still running the row keeps the last finished request's rate and
+    is labelled "measuring", because the engine exposes no live counter - its
+    own listener answers 401 on /props, /slots and /metrics and is started
+    without --metrics.
+
+ -- Sergey Andyk <asvzzz@narod.ru>  Sat, 05 Dec 2026 10:30:52 +0700
+
 loadgraph (1.0.0-3) noble; urgency=medium
 
   * LLM monitor: when a vendor keeps its serving key in a file that is missing

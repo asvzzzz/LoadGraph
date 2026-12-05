@@ -795,10 +795,15 @@ void SaveAppConfig(const AppConfig& cfg)
     out += "    \"page\":       " + EmitJsonString(cfg.page_bg_color)       + ",\n";
     out += "    \"section\":    " + EmitJsonString(cfg.section_bg_color)    + ",\n";
     out += "    \"chart\":      " + EmitJsonString(cfg.chart_bg_color)      + "\n";
-    out += "  },\n";
-    // View menu state.
+    out += "  }\n";
+    // View menu state. A comma after the previous member is written only when
+    // another member actually follows: an object must not end with one, and a
+    // loadgraph.cfg that does cannot be read by a strict JSON parser (jq,
+    // python -m json.tool, the VS Code language server) even though ours
+    // tolerates it.
     if (!cfg.view_menu.empty())
     {
+        out += ",\n";
         out += "  \"view_menu\": {\n";
         size_t idx = 0;
         for (const auto& kv : cfg.view_menu)
@@ -807,7 +812,7 @@ void SaveAppConfig(const AppConfig& cfg)
             if (++idx < cfg.view_menu.size()) out += ",";
             out += "\n";
         }
-        out += "  },\n";
+        out += "  }\n";
     }
     out += "}\n";
 
