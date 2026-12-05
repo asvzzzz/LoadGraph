@@ -73,6 +73,16 @@ static const int       kMonitorDefaultCtx = 32768;
 static const long long kAutoPortsMs   = 10000;
 static const long long kAutoKeysMs    = 30000;
 static const size_t    kMaxProbePorts = 32;
+// A port that answers HTTP 401 and that no key source unlocks is walked with
+// the full classification chain for this many cycles - the fast retries exist
+// because the vendor key map needs the owner pid, and that pid is only resolved
+// by the first cycle. Afterwards the probe shrinks to a single request at the
+// dead-port interval. This is a courtesy to the vendors' own logs: llama.cpp
+// writes one line per refused request, so running five endpoints against a
+// locked port every 5 s puts about 60 "unauthorized" lines per minute in the
+// user's log (measured with LM Studio's backend, which listens on its own
+// dynamic port and accepts nothing but /health without a key of its own).
+static const int         kAuthFastTries = 2;
 
 // ============================================================================
 // Small text helpers (Prometheus line scan, tolerant JSON lookup).
@@ -441,11 +451,14 @@ void LlmMonitor::Collect()
     for (const int port : m_ports)
     {
         PortState& st = m_state[port];
-        // Auth-walled ports (401) retry faster than dead ones: the vendor
-        // key map usually unlocks them within a couple of cycles, and the
-        // probe chain there is cheap (the server answers instantly).
+        // Auth-walled ports (401) retry faster than dead ones for the first
+        // cycles: the vendor key map usually unlocks them within a couple of
+        // cycles, and the probe chain there is cheap (the server answers
+        // instantly). A wall that stayed locked after those cycles is not worth
+        // five requests every 5 s - see kAuthFastTries.
         const long long ttl = st.hadServer   ? kTtlLiveMs
-                            : st.sawAuthWall ? 5000
+                            : st.sawAuthWall ? ((st.authTries < kAuthFastTries)
+                                                    ? 5000 : kTtlDeadMs)
                                              : kTtlDeadMs;
         if (st.lastProbeMs == 0 || nowMs - st.lastProbeMs >= ttl)
         {
@@ -458,7 +471,8 @@ void LlmMonitor::Collect()
             // row travels without GPU attribution until the sweep end, which the
             // readers show as N/A.
             if (!wasLive && st.hadServer) PublishNow();
-            if (st.sawAuthWall && !st.hadServer && m_apiKey.empty() &&
+            if (st.sawAuthWall && !st.hadServer && st.authTries < kAuthFastTries &&
+                m_apiKey.empty() &&
                 ApiKeyForPort(port).empty() &&
                 m_manualKeys.find(port) == m_manualKeys.end())
                 needKeyMap = true;
@@ -474,6 +488,7 @@ void LlmMonitor::Collect()
                 st.ctxMs = 0;
                 st.pidMs = 0;
                 st.authLogged = false;
+                st.authTries  = 0;
                 st.rateMs = 0;
                 // The counter baseline belongs to this server instance: a
                 // different server on the same port restarts the counters, and
@@ -1319,6 +1334,16 @@ std::string LlmMonitor::ApiKeyForPort(int port) const
     return std::string();
 }
 
+bool LlmMonitor::HasKeyForPort(int port) const
+{
+    // Every source HttpGet is allowed to authenticate with: the vendor key map,
+    // the single key from llm_api_key without a port prefix, and the manual
+    // "PORT:KEY" entries.
+    return !ApiKeyForPort(port).empty() ||
+           !m_apiKey.empty()           ||
+           m_manualKeys.find(port) != m_manualKeys.end();
+}
+
 int LlmMonitor::HttpGet(int port, const char* path, std::string& body,
                         int* httpStatus)
 {
@@ -1558,6 +1583,10 @@ static int StickyStart(const std::string& kind)
 
 void LlmMonitor::ProbePort(int port, PortState& st)
 {
+    // How the PREVIOUS cycle ended. The fields below describe the current one,
+    // and the quiet mode has to know that earlier cycles already hit a wall.
+    const bool wasAuthWalled = st.sawAuthWall;
+
     st.hadServer = false;
     st.sawAuthWall = false;
     st.slotsOff = false;
@@ -1582,6 +1611,29 @@ void LlmMonitor::ProbePort(int port, PortState& st)
         if (r < 0) closed = true;
         return r;
     };
+
+    // Quiet mode: a port that kept answering 401 for kAuthFastTries cycles and
+    // that no key source can open gets one question instead of the whole chain
+    // (see kAuthFastTries and PortState::authTries). Any other answer ends it at
+    // once - a new server on this port, a key that appeared in the vendor map,
+    // or a listener that stopped - so nothing is discovered later because of
+    // this: the next cycle runs the chain again from the start.
+    if (wasAuthWalled && st.authTries >= kAuthFastTries && !HasKeyForPort(port))
+    {
+        int status = 0;
+        const int r = Get("/v1/models", body, &status);
+        // Same wall: stay quiet. sawAuthWall keeps the owner pid refreshed by
+        // the sweep, so a key found later unlocks this port on the next cycle.
+        st.sawAuthWall = (r == 0 && status == 401);
+        if (st.sawAuthWall) ++st.authTries;
+        else
+        {
+            st.authTries = 0;
+            st.kindHint.clear();
+        }
+        st.info = std::move(m);
+        return;
+    }
 
     int rc = 0;
     if (from == 0)
@@ -1859,6 +1911,12 @@ void LlmMonitor::ProbePort(int port, PortState& st)
     // forget it when nothing matched - that port needs the whole chain again.
     st.kindHint = st.hadServer ? m.kind : std::string();
     if (st.hadServer || !st.sawAuthWall) st.authLogged = false;
+
+    // Full-chain cycles behind a wall: from kAuthFastTries on this port is
+    // probed quietly (one request, dead-port interval) - see the quiet mode at
+    // the top of this function.
+    if (st.sawAuthWall && !st.hadServer) ++st.authTries;
+    else                                 st.authTries = 0;
 
     m.alive = st.hadServer;
     st.info = std::move(m);

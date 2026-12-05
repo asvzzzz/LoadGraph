@@ -168,6 +168,17 @@ private:
         // no key source can unlock says why once instead of once per probe.
         // Cleared when the port becomes a server or stops answering 401.
         bool                 authLogged  = false;
+        // Cycles in a row this port answered 401 without becoming a server.
+        // The first ones retry fast (see the sweep): the vendor key map is
+        // built from the owner pid, and that pid is only known after the first
+        // cycle. From kAuthFastTries on the port is considered locked, and the
+        // probe shrinks to one request at the dead-port interval. This is a
+        // courtesy to the vendors: llama.cpp writes one line per refused
+        // request, so walking the whole classification chain against a locked
+        // port every 5 s puts 60 such lines per minute in the user's own log
+        // (measured with LM Studio's backend, which listens on its own dynamic
+        // port and accepts nothing but /health without a key we cannot have).
+        int                  authTries   = 0;
         // Vendor identified on the previous cycle ("llama-server", "ollama",
         // "lmstudio", "strata"), empty = not classified. ProbePort starts its
         // chain at that vendor's endpoint while the classification holds, so a
@@ -285,6 +296,12 @@ private:
     // nothing is logged.
     void RefreshAutoKeys(long long nowMs, bool force = false);
     std::string ApiKeyForPort(int port) const;
+
+    // True when any key source (the single config key, a manual "PORT:KEY"
+    // entry, or the vendor key map) can open this port. A locked port with a
+    // key still gets the whole classification chain, because that key is what
+    // identifies the server behind the wall.
+    bool HasKeyForPort(int port) const;
 
     std::vector<int>                     m_ports;
     std::string                          m_apiKey;   // manual global key
