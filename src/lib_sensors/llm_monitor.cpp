@@ -181,6 +181,39 @@ static bool JsonFindDouble(const std::string& j, const char* key, double& out,
     return true;
 }
 
+// Index of the ']' that closes the array opened at `open` (a '[' position), or
+// npos when the body ends before the array is closed. Nesting is counted and
+// brackets inside string literals are skipped, so a model path like
+// "C:\\a[b" cannot end the scan early.
+static size_t JsonArrayEnd(const std::string& j, size_t open)
+{
+    int  depth = 0;
+    bool inStr = false;
+    bool esc   = false;
+    for (size_t i = open; i < j.size(); ++i)
+    {
+        const char c = j[i];
+        if (inStr)
+        {
+            if (esc)             esc = false;
+            else if (c == '\\')  esc = true;
+            else if (c == '"')   inStr = false;
+            continue;
+        }
+        if (c == '"') { inStr = true; continue; }
+        if (c == '[' || c == '{')
+        {
+            ++depth;
+        }
+        else if (c == ']' || c == '}')
+        {
+            --depth;
+            if (depth <= 0) return i;
+        }
+    }
+    return std::string::npos;
+}
+
 // "2026-11-29T13:12:34.575Z" -> epoch milliseconds UTC, 0 on malformed
 // input. Used for the freshness test of a Strata monitor request entry.
 static long long ParseIsoUtcMs(const std::string& s)
@@ -1930,21 +1963,45 @@ void LlmMonitor::ApplyMonitorJson(const std::string& mon, PortState& st,
 
     // How full that window is - the "156k / 512k" figure of the host's own
     // monitor screen. The host's gauge wins when it has one. With an engine it
-    // did not start, context.usedTokens stays 0 and the fill is taken from the
-    // request the host just served: tokensIn (the prompt it accepted into the
-    // window) plus tokensOut (what the model wrote into the same window). Both
-    // are null while a request runs, so during generation the last completed
-    // request is what the host itself still reports.
+    // did not start, context.usedTokens stays 0 and the fill is taken from a
+    // served request: tokensIn (the prompt it accepted into the window) plus
+    // tokensOut (what the model wrote into the same window). Both stay null for
+    // as long as a request runs - measured: for the whole 16 s of a live
+    // generation the newest entry reads "state":"queued" with null counters -
+    // so the newest entry that carries numbers is used, which is what the
+    // host's own screen keeps showing while it generates. The scan is bounded
+    // by the requests[] array on purpose: "tokensIn" is also published after it
+    // in the session totals, and those sum every request instead of describing
+    // the window.
     long long used = 0;
     if (JsonFindInt(mon, "usedTokens", used) && used > 0)
-        m.ctxUsed = static_cast<int>(used);
-    else if (ob != std::string::npos)
     {
-        long long tin = 0, tout = 0;
-        if (JsonFindInt(mon, "tokensIn", tin, ob) && tin > 0)
+        m.ctxUsed = static_cast<int>(used);
+    }
+    else if (rq != std::string::npos)
+    {
+        const size_t rb = mon.find('[', rq);
+        const size_t re = (rb == std::string::npos)
+                              ? std::string::npos
+                              : JsonArrayEnd(mon, rb);
+        // A body cut off before the array closes gives no safe bound. The
+        // session totals that follow the array carry the same "tokensIn" name,
+        // and their sum is not a window fill, so nothing is reported instead of
+        // guessing where the requests end.
+        if (re != std::string::npos)
         {
-            if (!JsonFindInt(mon, "tokensOut", tout, ob) || tout < 0) tout = 0;
-            m.ctxUsed = static_cast<int>(tin + tout);
+            static const char kTokIn[] = "\"tokensIn\"";
+            for (size_t p = mon.find(kTokIn, rq);
+                 p != std::string::npos && p < re;
+                 p = mon.find(kTokIn, p + (sizeof(kTokIn) - 1u)))
+            {
+                long long tin = 0, tout = 0;
+                if (!JsonFindInt(mon, "tokensIn", tin, p) || tin <= 0) continue;
+                if (!JsonFindInt(mon, "tokensOut", tout, p) || tout < 0) tout = 0;
+                const long long sum = tin + tout;
+                m.ctxUsed = static_cast<int>(sum > 0x7FFFFFFF ? 0x7FFFFFFF : sum);
+                break;
+            }
         }
     }
     // A window cannot be more full than its size: a server that publishes a
