@@ -1,3 +1,23 @@
+loadgraph (1.0.0-5) noble; urgency=medium
+
+  * LLM monitor: a loopback port that answers HTTP 401 and that no key source
+    can open is no longer walked with the whole classification chain every few
+    seconds.  The fast retry (5 s) is kept for the first two cycles - it is what
+    makes a server on a dynamic port (Strata picks one per run) appear within
+    seconds, because the vendor key map needs the owner pid that only the first
+    cycle resolves.  From the third cycle on such a port gets one request
+    (GET /v1/models) at the dead-port interval of 30 s.  Vendors write refused
+    requests to their own logs: on a machine running LM Studio, its inference
+    backend (llama-server on its own port, which accepts nothing but /health
+    without its private key) gained 25 "unauthorized: Invalid API Key" lines per
+    minute from these probes; now it is 2.  Discovery is unchanged: any answer
+    other than 401 (another server on the port, a key that became known, a
+    listener that stopped) resumes the full chain on the next cycle, and a port
+    for which some key source does have a token is never probed quietly, since
+    behind a wall that key is what identifies the vendor.
+
+ -- Sergey Andyk <asvzzz@narod.ru>  Sat, 05 Dec 2026 14:58:21 +0700
+
 loadgraph (1.0.0-4) noble; urgency=medium
 
   * LLM monitor (Strata): the context fill ("ctx used/total") no longer turns
