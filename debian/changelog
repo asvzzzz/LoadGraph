@@ -1,3 +1,20 @@
+loadgraph (1.0.0-6) noble; urgency=medium
+
+  * Metrics history: every GPU snapshot now carries its core and VRAM clock
+    ("clk"/"memclk" in loadgraph.jsonl, "gpu_freq_mhz"/"vram_freq_mhz" on the
+    HTTP endpoint), and loadgraph.jsonl is appended across runs instead of being
+    rewritten by the first snapshot of each one, rotating to
+    loadgraph.jsonl.1 past 64 MiB - about three days of 5 s snapshots.
+    Investigating a 30 % drop in local LLM generation speed was impossible with
+    the old history: it kept only the current session, and nothing in it
+    recorded a clock, while a card showing 60-75 % "utilization" at 31 W of a
+    165 W limit looks exactly like an idle one until the frequency is read -
+    1000 MHz of a 3105 MHz maximum is a stalled card, not a capped or idle one.
+    The frequencies were already collected by NVAPI, NVML, ADL and the sysfs
+    paths; the aggregator was the only place that dropped them.
+
+ -- Sergey Andyk <asvzzz@narod.ru>  Sun, 06 Dec 2026 19:38:00 +0700
+
 loadgraph (1.0.0-5) noble; urgency=medium
 
   * LLM monitor: a loopback port that answers HTTP 401 and that no key source
