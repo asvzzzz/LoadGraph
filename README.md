@@ -54,7 +54,7 @@ Everything is read with **read-only HTTP `GET` requests to `127.0.0.1`**. Nothin
 | Unsloth Studio | the same llama.cpp surface, tagged `"build_info":"unsloth-studio/<version>"` | as above; the row keeps the vendor name |
 | Ollama | `GET /api/ps` containing `"models"` | loaded models and their context only - Ollama publishes no throughput |
 | LM Studio | `GET /api/v1/models` (0.3.x, `loaded_instances`), older builds `GET /api/v0/models` (`"state":"loaded"`) | loaded model, `context_length`, `config.parallel` as the slot total; no throughput |
-| Strata | `GET /v1/models` containing `"owned_by":"strata"`, live data from `GET /api/monitor` | model, `maxTokens`, `outputTps` / `promptTps`, engine phase |
+| Strata | `GET /v1/models` containing `"owned_by":"strata"`, live data from `GET /api/monitor` | model, context window (the monitor's `maxTokens` when the host loaded the model itself, otherwise the model's own `context_length` - the monitor starts that field at a built-in 32768 and keeps it for an engine it did not start), `outputTps` / `promptTps`, engine phase |
 
 A port classified on an earlier sweep is probed at **its own vendor endpoint first**. That is not cosmetic: several products log every unknown path as an error in their own output (LM Studio answers any path with HTTP 200 plus `[ERROR] Unexpected endpoint or method`), and a full chain every 3 s would bury their logs. The hint is dropped as soon as the vendor stops recognizing itself on that endpoint, so a replaced server is reclassified on the next sweep.
 

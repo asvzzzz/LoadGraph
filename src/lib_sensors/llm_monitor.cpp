@@ -67,6 +67,14 @@ static const size_t      kAvgWindowSamples = 300;
 // externally started engine it stays a placeholder (see the ctx
 // precedence in ProbePort).
 static const int       kMonitorDefaultCtx = 32768;
+// A context size a server can plausibly serve: 1K..4M tokens. Both sources that
+// are read for it - Strata's launch record and the vendor's own model list - go
+// through this one check, so a truncated body or a byte count can never become
+// the window a row reports.
+static bool PlausibleCtx(long long v)
+{
+    return v >= 1024 && v <= 4 * 1024 * 1024;
+}
 // Auto-discovery cadences: the loopback LISTEN set is re-enumerated every
 // 10 s (one tcp-table snapshot), vendor config keys re-read every 30 s.
 // The probe list is capped so a crowded dev machine cannot stall a sweep.
@@ -1118,7 +1126,7 @@ int LlmMonitor::ReadStrataMaxContext(const std::vector<int>& enginePids)
 
         // Sanity bounds for a context size (1K..4M tokens): reject junk.
         const long long v = FindArgValue(body, "--max-context");
-        if (v >= 1024 && v <= 4 * 1024 * 1024)
+        if (PlausibleCtx(v))
             return static_cast<int>(v);
     }
     return 0;
@@ -1854,6 +1862,18 @@ void LlmMonitor::ProbePort(int port, PortState& st)
             else if (JsonFindString(body2, "id", idv))
                 m.model = idv;
             m.modelCount = JsonCount(body2, "\"object\":\"model\"");
+            // The vendor's own record of the loaded model carries the real
+            // window ("context_length", with "meta.n_ctx" beside it). The
+            // monitor read below starts context.maxTokens at its built-in
+            // 32768 and keeps it until the host loaded the model itself, so
+            // without this line the row would end up reporting a placeholder it
+            // cannot believe: measured on this machine, the served model says
+            // 524288 while the monitor says 32768 and the newest request carries
+            // 334684 tokens - which the staleness guard reads as a contradiction
+            // and turns into N/A.
+            long long ctxv = 0;
+            if (JsonFindInt(body2, "context_length", ctxv) && PlausibleCtx(ctxv))
+                m.nCtx = static_cast<int>(ctxv);
             st.hadServer = true;
 
             // The host's own live monitor (the endpoint its Monitor screen
@@ -1942,7 +1962,14 @@ void LlmMonitor::ApplyMonitorJson(const std::string& mon, PortState& st,
     if (JsonFindDouble(mon, "promptTps", v) && v > 0.0)
         m.promptTokPerSec = v;
     long long iv = 0;
-    if (JsonFindInt(mon, "maxTokens", iv) && iv > 0)
+    // Only a value bigger than the built-in default counts. monitor.mjs starts
+    // context.maxTokens at 32768 and keeps it until the host loaded the model
+    // itself, so for an engine started elsewhere it is a placeholder, not a
+    // window: accepting it would overwrite the real window the vendor published
+    // in /v1/models during the same cycle, and the staleness guard below would
+    // then reject the whole field, because a live request carries more tokens
+    // than that placeholder.
+    if (JsonFindInt(mon, "maxTokens", iv) && iv > kMonitorDefaultCtx)
         m.nCtx = static_cast<int>(iv);
     if (JsonFindInt(mon, "pid", iv) && iv > 0)
         m.enginePid = static_cast<int>(iv);
@@ -1994,13 +2021,13 @@ void LlmMonitor::ApplyMonitorJson(const std::string& mon, PortState& st,
                     m.promptTokPerSec = pt;
             }
 
-            // Staleness guard for ctx: monitor.mjs starts context.maxTokens at
-            // a built-in 32768 and only updates it when the host itself loaded
-            // a model; with an externally started engine it is a placeholder.
-            // A real window cannot be smaller than what the server just
-            // accepted, so when the newest request's tokensIn exceeds the
-            // reported maximum, report the maximum as unknown (N/A) instead of
-            // repeating a number the server's own history contradicts.
+            // Staleness guard for ctx: whatever window the row ended up with -
+            // the monitor's maxTokens (accepted only above the built-in 32768
+            // placeholder) or the vendor's own context_length - a real one
+            // cannot be smaller than what the server just accepted, so when the
+            // newest request's tokensIn exceeds it, the field is reported as
+            // unknown (N/A) instead of repeating a number the server's own
+            // history contradicts.
             if (m.nCtx > 0)
             {
                 long long tin = 0;
