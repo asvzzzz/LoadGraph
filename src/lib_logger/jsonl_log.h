@@ -8,8 +8,11 @@
 // 100 ms loop in the TTY) and the writer throttles itself to one line
 // every 5 seconds. Format: one JSON object per line
 // {"timestamp":"...","cpu":{...},"ram":{...},"gpus":[...]}.
-// The first snapshot of a run rewrites the file, so it holds only the
-// current session - same fresh-per-run behavior as loadgraph.log.
+// The history is appended across runs - a restart keeps the previous session's
+// snapshots, which is the only way to compare "before" and "after" - and the
+// file is rotated to "<path>.1" once it passes 64 MiB (about three days of
+// snapshots). GPU objects carry "clk" and "memclk" (core and VRAM clock in
+// MHz, -1 = not reported) next to load/temp/power.
 // Timestamps are local time WITHOUT any UTC designator.
 // A single thread per process performs the writes (the GUI timer thread
 // or the TTY loop thread), so no locking is required; the file is reopened
@@ -24,7 +27,7 @@ struct RamData;
 struct GpuData;
 
 // Enables the log (empty path disables it). Call once at startup before
-// the periodic JsonlLogSnapshot() calls; resets the per-run state.
+// the periodic JsonlLogSnapshot() calls; resets the write throttle.
 void JsonlLogSetPath(const std::string& path);
 
 // Records one metrics snapshot: writes only when the log is enabled and

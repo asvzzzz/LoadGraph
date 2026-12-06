@@ -168,12 +168,14 @@ static std::string BuildJson()
              "\"vram_used_bytes\":%llu,\"vram_total_bytes\":%llu,"
              "\"fan_rpm\":%d,\"fan_percent\":%.1f,\"fan_max_rpm\":%d,"
              "\"power_watts\":%.1f,\"power_limit_watts\":%.1f,"
+             "\"gpu_freq_mhz\":%.1f,\"vram_freq_mhz\":%.1f,"
              "\"cuda_index\":%d}",
             SafeDouble(g.loadPercent), SafeDouble(g.temperature),
             (unsigned long long)g.vramUsedBytes,
             (unsigned long long)g.vramTotalBytes,
             g.fanRpm, SafeDouble(g.fanPercent), g.fanMaxRpm,
             SafeDouble(g.powerWatts), SafeDouble(g.powerLimitWatts),
+            SafeDouble(g.gpuFreqMhz), SafeDouble(g.vramFreqMhz),
             g.cudaIndex);
         out += buf;
     }

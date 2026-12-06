@@ -1,8 +1,8 @@
 #include "jsonl_log.h"
 
 #include "metrics_api.h"
+#include "logger.h"
 
-#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cctype>
@@ -75,14 +75,28 @@ static std::string ClassifyGpuLoad(double load, double temp, double power, doubl
     return "light";
 }
 
+// Upper bound of one history file. A snapshot is about 1.1 kB and one is
+// written every 5 s, so 64 MiB covers a little over three days of continuous
+// monitoring; past that the file is rotated and a new one is started.
+static const long kMaxHistoryBytes = 64L * 1024 * 1024;
+
+/// Moves the history file to "<path>.1", replacing the previous rotation, so
+/// that the next snapshot starts a new file. The CRT rename does not overwrite
+/// an existing target on Windows, hence the explicit remove first. Both writers
+/// (GUI and TTY) reopen the file for every snapshot, so neither of them can be
+/// left holding the old name.
+/// @return true when the file was moved.
+static bool RotateHistory(const std::string& path)
+{
+    const std::string rotated = path + ".1";
+    std::remove(rotated.c_str());
+    return std::rename(path.c_str(), rotated.c_str()) == 0;
+}
+
 // Path of the active log; empty = disabled. Set from the main thread, read by
 // the writer timer - guarded so a future config change cannot race.
 static std::string s_path;
 static std::mutex   s_pathMtx;
-
-// Cleared after the first successful write of this run. Only touched by
-// the single writer thread, atomic keeps it race-free by construction.
-static std::atomic<bool> s_freshWrite{true};
 
 // 5 s throttle anchor. Updated on every write ATTEMPT (not only success)
 // so a broken path cannot turn into a fopen retry storm.
@@ -92,7 +106,6 @@ void JsonlLogSetPath(const std::string& path)
 {
     std::lock_guard<std::mutex> lock(s_pathMtx);
     s_path = path;
-    s_freshWrite.store(true);
     // First snapshot becomes due 5 s after startup, matching the previous
     // console behavior (no partial-metrics line at launch).
     s_lastWrite = std::chrono::steady_clock::now();
@@ -162,6 +175,13 @@ void JsonlLogSnapshot(const CpuData& cpu, const RamData& ram,
         json += "\"power\":" + Num(g.powerWatts) + ",";
         json += "\"vram_total\":" + Num(static_cast<double>(g.vramTotalBytes) / (1024.0*1024*1024)) + ",";
         json += "\"vram_used\":" + Num(static_cast<double>(g.vramUsedBytes) / (1024.0*1024*1024)) + ",";
+        // Clocks in MHz: without them a slow generation cannot be explained.
+        // Power and utilization stay low both on an idle card and on a card
+        // that waits for the bus or for another GPU, and only the clock shows
+        // which of the two it is. -1 = the driver reported nothing (Num keeps
+        // negative values, it only replaces non-finite ones with 0).
+        json += "\"clk\":" + Num(g.gpuFreqMhz) + ",";
+        json += "\"memclk\":" + Num(g.vramFreqMhz) + ",";
         json += "\"cuda_index\":" + std::to_string(g.cudaIndex) + ",";
         json += "\"type\":\"" + loadType + "\"}";
     }
@@ -194,21 +214,32 @@ void JsonlLogSnapshot(const CpuData& cpu, const RamData& ram,
 
     json += "]}";
 
-    // Write to file: the first snapshot of this run truncates it, the rest
-    // append. The fresh flag is cleared only after a successful write, so a
-    // failed open does not turn the next attempt into an append over the old
-    // file of the previous run.
-    const bool fresh = s_freshWrite.load();
+    // The history is appended for the whole life of the file. A restart must
+    // not discard the snapshots of the previous session: the question this log
+    // answers ("did generation get slower?") can only be asked across runs.
+    // Both builds append, and every line is a self-contained JSON object, so a
+    // GUI and a console build running at the same time cannot corrupt each
+    // other's records.
     FILE* fp = nullptr;
 #ifdef PLATFORM_WINDOWS
-    fopen_s(&fp, path.c_str(), fresh ? "w" : "a");
+    fopen_s(&fp, path.c_str(), "a");
 #else
-    fp = fopen(path.c_str(), fresh ? "w" : "a");
+    fp = fopen(path.c_str(), "a");
 #endif
-    if (fp)
-    {
-        fprintf(fp, "%s\n", json.c_str());
-        fclose(fp);
-        s_freshWrite.store(false);
-    }
+    if (!fp) return;
+
+    fprintf(fp, "%s\n", json.c_str());
+    // In append mode the write position after the record IS the end of the
+    // file, so ftell gives the history size without a second stat call.
+    const long historyBytes = ftell(fp);
+    fclose(fp);
+
+    // Size cap: past kMaxHistoryBytes the file is moved aside and a new one is
+    // started. Rewriting the head in place would need a full copy through a
+    // temporary file; a rotation keeps the writer a pure append and bounds the
+    // disk use at two files. A failed rotation is not fatal - the next
+    // snapshot appends to the same file and tries again.
+    if (historyBytes > kMaxHistoryBytes && RotateHistory(path))
+        LOGI("JSONL history reached %ld bytes, rotated to %s.1",
+             historyBytes, path.c_str());
 }

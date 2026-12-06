@@ -90,6 +90,12 @@ struct GpuData {
     int         fanMaxRpm       = -1;    // Reported fan maximum, -1 = unknown
     double      powerWatts      = -1.0;
     double      powerLimitWatts = -1.0;
+    // Current core (graphics/SM) and VRAM clock in MHz, -1 when the driver does
+    // not report them. They are what separates a card that is capped from one
+    // that is stalled: 70 % "utilization" at 1.0 GHz of a 3.1 GHz maximum means
+    // the card spends that time waiting, not computing.
+    double      gpuFreqMhz      = -1.0;
+    double      vramFreqMhz     = -1.0;
     // CUDA device index (LM Studio / llama.cpp numbering), -1 when unknown
     // or the card is not a CUDA device.
     int         cudaIndex       = -1;

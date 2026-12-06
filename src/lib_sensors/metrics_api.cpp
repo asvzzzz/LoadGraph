@@ -130,6 +130,11 @@ std::vector<GpuData> MetricsGetGpus()
         // The limit was never copied: the web power chart and the TTY power bar
         // always fell back to their hard coded maximum.
         d.powerLimitWatts = m.powerLimitWatts;
+        // GpuMetrics leaves the frequencies at 0.0 when no source answered;
+        // -1 is this project's N/A, so the gap is normalized here once instead
+        // of every reader having to know the difference between 0 and "none".
+        d.gpuFreqMhz   = (m.gpuFreqMhz   > 0.0) ? m.gpuFreqMhz   : -1.0;
+        d.vramFreqMhz  = (m.vramFreqMhz > 0.0) ? m.vramFreqMhz  : -1.0;
         d.cudaIndex      = m.cudaIndex;
         out.push_back(d);
     }
