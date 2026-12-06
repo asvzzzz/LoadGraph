@@ -1,3 +1,24 @@
+loadgraph (1.0.0-7) noble; urgency=medium
+
+  * LLM monitor (Strata): the context window no longer turns into N/A when the
+    served model runs on an engine the host does not supervise.  monitor.mjs
+    starts context.maxTokens at a built-in 32768 and replaces it only when the
+    host itself loaded the model, so for such an engine it is a placeholder;
+    accepting it overwrote the window, and the rule "a real window cannot be
+    smaller than what the server just accepted" then rejected the whole field,
+    because a live request carries more tokens than the placeholder (measured:
+    the monitor said 32768 while the newest request had 334684 tokens and the
+    row showed ctx N/A next to a fill of 419640).  The vendor's own model record
+    is read instead - /v1/models publishes context_length (524288 on that
+    machine) - and the monitor's maxTokens counts only above the built-in
+    default, so a real window from a supervised engine still takes precedence.
+    Both sources go through one 1K..4M bound.  After the fix the same row shows
+    ctx 524288 with a fill of 423302.  The per-process VRAM and the slot counts
+    of that row stay N/A: NVML answers [N/A] for used memory on that machine and
+    the monitor does not publish slots for an engine it did not start.
+
+ -- Sergey Andyk <asvzzz@narod.ru>  Mon, 07 Dec 2026 05:58:00 +0700
+
 loadgraph (1.0.0-6) noble; urgency=medium
 
   * Metrics history: every GPU snapshot now carries its core and VRAM clock
