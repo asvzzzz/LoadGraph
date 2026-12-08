@@ -1,3 +1,51 @@
+loadgraph (1.0.1-1) noble; urgency=medium
+
+  * New upstream version 1.0.1 - the first release published as a release, with
+    the binaries attached to the git tag.  The code is the one 1.0.0-7 already
+    carried; what this version adds is the metadata that had drifted away from
+    it: VERSION, the CMake project version and the two man pages still said
+    1.0.0 while the package, the download archive and the git tag had moved on.
+    The v1.0.0 tag dates from 11 November and 131 commits had landed by the time
+    this was cut, and the package never carried a version for them, so they are
+    summarised here once:
+  * Local LLM monitor (new): llama.cpp, Unsloth Studio, Ollama, LM Studio and
+    Strata are recognised on loopback and reported per server - loaded model,
+    context fill against the window, busy slots, generation and prompt tokens/s
+    and the GPU and VRAM their process tree is charged with.  Throughput is a
+    ratio of the engine's own counters, never tokens over wall time, and the
+    five minute average counts generating samples only, so a pause leaves it
+    where the last run put it.  Ports are auto-discovered from the LISTEN set,
+    vendor keys are read from the vendor's own state file or from the local
+    client config that addresses the port, and a port no key can open is probed
+    once every 30 s instead of five requests every 5 s - LM Studio's backend
+    wrote about 60 rejected-request lines per minute into its own log otherwise.
+  * Intel GPU monitoring (new): IGCL on Windows (ControlLib.dll, loaded
+    dynamically, no SDK and no elevation) and i915/xe through sysfs, the driver
+    PMU and the DRM memory-region query on Linux.  Which of those a given kernel
+    exposes is printed once at startup, and what it does not expose stays N/A
+    rather than being estimated.
+  * Debian/Ubuntu packaging (new): debian/, the CMake install rules and the man
+    pages, so the Linux build installs as a .deb with a menu entry, an icon and
+    a man page.  dpkg-shlibdeps computes the depends from what the binaries
+    really link: no GPU vendor package is pulled in, because NVML, ADL, IGCL and
+    libcuda are loaded with dlopen() at run time.
+  * Metrics history: every GPU snapshot carries its core and VRAM clock, and
+    loadgraph.jsonl is appended across runs instead of being rewritten by the
+    first snapshot of each one, rotating past 64 MiB.  Without the clock a card
+    that waits for the bus is indistinguishable from an idle one - same low
+    power, same low utilization, and only the frequency says which it is.
+  * Storage monitor: the disk inventory is a WMI read that opens no disk handle
+    and sends no IOCTL, so a disk the power plan has parked stays parked.
+  * CPU fan: the Nuvoton NCT679x tachometer registers store RPM, not a counter,
+    and a tach dropout is reported as no data rather than as a stopped fan.
+  * Config: loadgraph.cfg is written as strict JSON - no trailing comma, no
+    comments - and a leading UTF-8 BOM is skipped rather than making the file
+    unreadable, which used to cost a user every setting at once.
+  * README: the download line named LoadGraph.exe, a file no build produces;
+    the archive holds LoadGraphGUI.exe and LoadGraphTTY.exe.
+
+ -- Sergey Andyk <asvzzz@narod.ru>  Tue, 08 Dec 2026 21:15:00 +0700
+
 loadgraph (1.0.0-7) noble; urgency=medium
 
   * LLM monitor (Strata): the context window no longer turns into N/A when the

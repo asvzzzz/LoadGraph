@@ -19,6 +19,8 @@ debian/*.substvars
 debian/*.debhelper.log
 # collected build artifacts (Windows exes, Linux binaries, .deb)
 inst/
+# the download archive staged for the mirror, packed out of inst/
+/LoadGraph.zip
 *.deb
 *.ddeb
 *.buildinfo
