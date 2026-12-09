@@ -23,6 +23,25 @@ static const char* kHtmlPageHead = R"(<!DOCTYPE html>
   /* Header right side: "Uptime: ..." mirrors the GUI header on every tick. */
   h1 { display: flex; align-items: baseline; }
   .uptime { margin-left: auto; color: #9aa0b4; font-size: 11px; white-space: nowrap; }
+
+  /* View menu: the web twin of the GUI's View menu.  A button in the header
+     opens a dropdown of checkboxes; the state lives in localStorage so every
+     browser keeps its own arrangement, and the GUI keeps its own in
+     loadgraph.cfg - the two never share state. */
+  .viewmenu { position: relative; margin-left: 10px; flex: 0 0 auto; }
+  .viewmenu button { background: #16213e; color: #e0e0e0; border: 1px solid #2a3a5e;
+                     border-radius: 6px; padding: 1px 10px; font: inherit;
+                     font-size: 11px; cursor: pointer; }
+  .viewmenu button:hover { border-color: #3d5488; }
+  .view-panel { position: absolute; right: 0; top: 130%; z-index: 50;
+                background: #16213e; border: 1px solid #2a3a5e; border-radius: 8px;
+                padding: 6px 10px; min-width: 180px;
+                box-shadow: 0 6px 18px rgba(0, 0, 0, .5); }
+  .view-panel label { display: flex; gap: 6px; align-items: center;
+                      padding: 1px 0; font-size: 12px; cursor: pointer;
+                      white-space: nowrap; }
+  .view-panel .vg { margin: 5px 0 1px; color: #8a93b0; font-size: 10px;
+                    text-transform: uppercase; letter-spacing: .06em; }
   .gpu-title { color: var(--c-cpu-title, #76B900); font-size: 13px; font-weight: bold;
                flex: 0 0 auto; white-space: nowrap; overflow: hidden;
                text-overflow: ellipsis; }
@@ -109,7 +128,11 @@ static const char* kHtmlPageHead = R"(<!DOCTYPE html>
 </head>)";
 // Split into several literals to avoid MSVC C2026 on large raw strings.
 static const char* kHtmlPageBody1 = R"(<body>
-<h1><span id="cpuName" class="cpu-name"></span><span id="uptimeVal" class="uptime"></span></h1>
+<h1><span id="cpuName" class="cpu-name"></span><span id="uptimeVal" class="uptime"></span>
+<div class="viewmenu">
+  <button id="viewBtn" type="button">View</button>
+  <div id="viewPanel" class="view-panel" hidden></div>
+</div></h1>
 <div id="connWarn">Warning -- retrying...</div>
 <div class="content">
 
@@ -117,33 +140,33 @@ static const char* kHtmlPageBody1 = R"(<body>
 <div class="section" id="cpuSection">
   <!-- Row 1: Load | Temp (same slots as a GPU Load | Temp row) -->
   <div class="chart-row">
-    <div class="chart-cell">
+    <div class="chart-cell" id="loadCell" data-vk="cpu_load">
       <div class="val-row">Load <span class="val-val" id="cpuLoadVal">--%</span></div>
       <canvas id="cpuChart" class="chart"></canvas>
     </div>
-    <div class="chart-cell">
+    <div class="chart-cell" id="tempCell" data-vk="cpu_temp">
       <div class="val-row">Temp <span class="val-val" id="cpuTempVal">N/A</span></div>
       <canvas id="tempChart" class="chart"></canvas>
     </div>
   </div>
   <!-- Row 2: RAM | Fan (RAM takes the slot a GPU VRAM cell occupies) -->
   <div class="chart-row">
-    <div class="chart-cell">
+    <div class="chart-cell" id="ramCell" data-vk="ram">
       <div class="val-row">RAM <span class="val-val" id="ramUsedVal">-- GB</span></div>
       <canvas id="ramChart" class="chart"></canvas>
     </div>
-    <div class="chart-cell" id="fanCell" style="display:none">
+    <div class="chart-cell" id="fanCell" data-vk="fan" data-data-ok="0" style="display:none">
       <div class="val-row">Fan <span class="val-val" id="fanVal">N/A</span></div>
       <canvas id="fanChart" class="chart"></canvas>
     </div>
   </div>
   <!-- Row 2b: Freq (full width, shown once a frequency reading exists) -->
-  <div class="full-row" id="cpuFreqRow" style="display:none">
+  <div class="full-row" id="cpuFreqRow" data-vk="cpu_freq" data-data-ok="0" style="display:none">
     <div class="val-row">Freq <span class="val-val" id="cpuFreqVal">N/A</span></div>
     <canvas id="freqChart" class="chart"></canvas>
   </div>
   <!-- Row 3: Power (full width, shown only when TDP > 0) -->
-  <div class="full-row" id="cpuPowerRow" style="display:none">
+  <div class="full-row" id="cpuPowerRow" data-vk="cpu_power" data-data-ok="0" style="display:none">
     <div class="val-row">Power <span class="val-val" id="cpuPowerVal">N/A</span></div>
       <canvas id="powerChart" class="chart"></canvas>
   </div>
@@ -154,7 +177,7 @@ static const char* kHtmlPageBody1 = R"(<body>
 <!-- Total Power - section hides as a whole when no reading is available.
      It sits above the LLM section: the two views mirror each other, and the
      LLM statistics are the last block of the page. -->
-<div class="section" id="totalPowerSection" style="display:none">
+<div class="section" id="totalPowerSection" data-vk="total_power" data-data-ok="0" style="display:none">
   <div class="full-row" id="totalPowerRow">
     <div class="val-row">Total Power <span class="val-val" id="totalPowerVal">N/A</span></div>
       <canvas id="totalPowerChart" class="chart"></canvas>
@@ -170,6 +193,81 @@ static const char* kHtmlPageBody2 = R"(
 <script>
 const C = window.__CFG.color;
 const MAX_P = 60;
+
+// -- View menu -------------------------------------------------------------
+// The web twin of the GUI's View menu: one checkbox per chart, grouped like
+// the menu.  State lives in localStorage so each browser keeps its own
+// arrangement; the GUI keeps its own in loadgraph.cfg and the two never
+// share state.  applyView() is the single place where a chart's real display
+// is decided: the data gate (dataset.dataOk, written by the update functions)
+// AND the view gate (this menu).  Elements carry data-vk="<key>"; the update
+// functions must never write style.display for those keys, or the two gates
+// would fight every tick.
+var VIEW_KEYS = [
+  ['CPU', 'cpu_load',   'CPU Load'],
+  ['CPU', 'cpu_temp',   'CPU Temp'],
+  ['CPU', 'ram',        'System RAM'],
+  ['CPU', 'fan',        'CPU Fan'],
+  ['CPU', 'cpu_freq',   'CPU Freq'],
+  ['CPU', 'cpu_power',  'CPU Power'],
+  ['GPU', 'gpu_load',   'GPU Load'],
+  ['GPU', 'gpu_temp',   'GPU Temp'],
+  ['GPU', 'gpu_vram',   'GPU VRAM'],
+  ['GPU', 'gpu_fan',    'GPU Fan'],
+  ['GPU', 'gpu_freq',   'GPU Freq'],
+  ['GPU', 'gpu_memfreq','GPU Mem Freq'],
+  ['GPU', 'gpu_power',  'GPU Power'],
+  ['LLM', 'llm_text',   'LLM Statistics'],
+  ['LLM', 'llm',        'LLM Tokens/s'],
+  ['LLM', 'llm_gpu',    'LLM GPU %'],
+  ['Other', 'total_power', 'Total Power'],
+];
+var viewState = {};
+try {
+  viewState = JSON.parse(localStorage.getItem('loadgraph-view') || '{}') || {};
+} catch (e) { viewState = {}; }
+
+function viewOn(k) { return viewState[k] !== false; }
+
+function applyView() {
+  document.querySelectorAll('[data-vk]').forEach(function (el) {
+    var on = viewOn(el.getAttribute('data-vk'));
+    var dataOk = el.dataset.dataOk !== '0';
+    el.style.display = (on && dataOk) ? '' : 'none';
+  });
+}
+
+function saveView() {
+  try { localStorage.setItem('loadgraph-view', JSON.stringify(viewState)); }
+  catch (e) { /* private mode: the menu still works until the reload */ }
+}
+
+function buildViewMenu() {
+  var panel = document.getElementById('viewPanel');
+  var html = '', group = '';
+  VIEW_KEYS.forEach(function (e) {
+    if (e[0] !== group) { group = e[0]; html += '<div class="vg">' + e[0] + '</div>'; }
+    html += '<label><input type="checkbox" data-vk="' + e[1] + '"' +
+            (viewOn(e[1]) ? ' checked' : '') + '> ' + e[2] + '</label>';
+  });
+  panel.innerHTML = html;
+  panel.querySelectorAll('input').forEach(function (cb) {
+    cb.addEventListener('change', function () {
+      viewState[cb.getAttribute('data-vk')] = cb.checked;
+      saveView();
+      applyView();
+      // Hiding a row changes what the equal-height solve has to share, so the
+      // layout is recomputed and the curves redrawn right away.
+      updateFlex();
+      redrawAll();
+    });
+  });
+}
+)";
+// Split again at a line boundary: MSVC rejects a single raw string over ~16 KB
+// (C2026), and the view menu pushed this chunk past the limit.  The join in
+// GetHtmlBody() makes the chunks one script again.
+static const char* kHtmlPageBody2b = R"(
 
 // Rolling chart. draw() is now exposed AND a ResizeObserver is attached per
 // canvas, so the drawing buffer tracks the CSS box on any layout change
@@ -356,21 +454,25 @@ function updateCpu(d) {
 
   // CPU Freq - row shown once a reading exists; auto-scaled, because the clock
   // moves over the whole range of the silicon and a fixed scale would clip it.
+  // Data visibility and view visibility are separate gates: the update
+  // functions record what the data allows in dataset.dataOk, and applyView()
+  // combines it with the View menu state into the real display.  Writing
+  // style.display here as well would let the two gates fight every tick.
   var fqRow = document.getElementById('cpuFreqRow');
   if (d.cpu_freq_mhz >= 0) {
-    fqRow.style.display = '';
+    fqRow.dataset.dataOk = '1';
     if (!freqChart) freqChart = makeChart('freqChart', C.cpuFreq, 0, true);
     document.getElementById('cpuFreqVal').textContent =
         d.cpu_freq_mhz.toFixed(0) + ' MHz';
     freqChart.push(d.cpu_freq_mhz);
   } else {
-    fqRow.style.display = 'none';
+    fqRow.dataset.dataOk = '0';
   }
 
   // CPU Power - row shown whenever TDP is known OR a real power reading exists.
   var ppRow = document.getElementById('cpuPowerRow');
   if (d.tdp_watts > 0 || d.cpu_power > 0) {
-    ppRow.style.display = '';
+    ppRow.dataset.dataOk = '1';
     var pYmax = Math.max(250, (d.tdp_watts > 0 ? d.tdp_watts : 300) * 1.1);
     if (!powerChart) {
       powerChart = makeChart('powerChart', C.cpuPower, pYmax);
@@ -384,7 +486,7 @@ function updateCpu(d) {
       document.getElementById('cpuPowerVal').textContent = 'N/A';
     }
   } else {
-    ppRow.style.display = 'none';
+    ppRow.dataset.dataOk = '0';
   }
 
   // Total Power - CPU + RAM + all GPUs with valid power readings.
@@ -397,12 +499,12 @@ function updateCpu(d) {
   }
   var tpSec = document.getElementById('totalPowerSection');
   if (totalW > 0) {
-    tpSec.style.display = '';
+    tpSec.dataset.dataOk = '1';
     if (!totalPowerChart) totalPowerChart = makeChart('totalPowerChart', C.totalPower, 1000);
     document.getElementById('totalPowerVal').textContent = totalW.toFixed(1) + ' W';
     totalPowerChart.push(totalW);
   } else {
-    tpSec.style.display = 'none';
+    tpSec.dataset.dataOk = '0';
   }
 
   // CPU Temp.
@@ -416,12 +518,12 @@ function updateCpu(d) {
 
   // CPU Fan.
   if (d.fan_rpm > 0) {
-    document.getElementById('fanCell').style.display = '';
+    document.getElementById('fanCell').dataset.dataOk = '1';
     if (!fanChart) fanChart = makeChart('fanChart', C.gpuFan, 3000);
     document.getElementById('fanVal').textContent = d.fan_rpm + ' RPM';
     fanChart.push(d.fan_rpm);
   } else {
-    document.getElementById('fanCell').style.display = 'none';
+    document.getElementById('fanCell').dataset.dataOk = '0';
   }
 }
 
@@ -482,19 +584,23 @@ function updateGpu(d) {
     clearChartsFrom(sec);
     sec.appendChild(title);
 
-    function addSideBySide(lLabel, lValId, lCanvas, rLabel, rValId, rCanvas) {
+    // The optional vk keys tag the cell/row with the View menu entry that can
+    // hide it; applyView() reads data-vk off every element.
+    function addSideBySide(lLabel, lValId, lCanvas, rLabel, rValId, rCanvas,
+                           lVk, rVk) {
       var row = document.createElement('div');
       row.className = 'chart-row';
       row.innerHTML =
-        '<div class="chart-cell"><div class="val-row">'+esc(lLabel)+' <span class="val-val" id="'+lValId+'">--</span></div>' +
+        '<div class="chart-cell"'+(lVk?' data-vk="'+lVk+'"':'')+'><div class="val-row">'+esc(lLabel)+' <span class="val-val" id="'+lValId+'">--</span></div>' +
        '<canvas id="'+lCanvas+'" class="chart"></canvas></div>' +
-      '<div class="chart-cell"><div class="val-row">'+esc(rLabel)+' <span class="val-val" id="'+rValId+'">--</span></div>' +
+      '<div class="chart-cell"'+(rVk?' data-vk="'+rVk+'"':'')+'><div class="val-row">'+esc(rLabel)+' <span class="val-val" id="'+rValId+'">--</span></div>' +
        '<canvas id="'+rCanvas+'" class="chart"></canvas></div>';
       sec.appendChild(row);
     }
-    function addFullRow(fLabel, fValId, fCanvas) {
+    function addFullRow(fLabel, fValId, fCanvas, fVk) {
       var row = document.createElement('div');
       row.className = 'full-row';
+      if (fVk) row.setAttribute('data-vk', fVk);
       row.innerHTML = '<div class="val-row">'+esc(fLabel)+' <span class="val-val" id="'+fValId+'">--</span></div>' +
                       '<canvas id="'+fCanvas+'" class="chart"></canvas>';
       sec.appendChild(row);
@@ -507,7 +613,8 @@ static const char* kHtmlPageBody3 = R"(
 
     // Row 1: Load | Temp.
     addSideBySide('Load','gpu'+i+'LoadVal','gpu'+i+'LoadChart',
-                  'Temp', 'gpu'+i+'TempVal','gpu'+i+'TempChart');
+                  'Temp', 'gpu'+i+'TempVal','gpu'+i+'TempChart',
+                  'gpu_load', 'gpu_temp');
     // load_percent < 0 means the driver does not report the utilization of this
     // card: no chart, and the value reads N/A instead of "-1.0%".
     var lvEl = document.getElementById('gpu'+i+'LoadVal');
@@ -530,7 +637,8 @@ static const char* kHtmlPageBody3 = R"(
 
     // Row 2: VRAM | Fan.
     addSideBySide('VRAM','gpu'+i+'VramVal','gpu'+i+'VramChart',
-                  'Fan',  'gpu'+i+'FanVal', 'gpu'+i+'FanChart');
+                  'Fan',  'gpu'+i+'FanVal', 'gpu'+i+'FanChart',
+                  'gpu_vram', 'gpu_fan');
     var vKey = 'gpu'+i+'VramChart';
     if (g.vram_total_bytes > 0) {
       var vGb = g.vram_used_bytes / (1024*1024*1024);
@@ -567,7 +675,8 @@ static const char* kHtmlPageBody3 = R"(
     // fourth argument) rather than inventing a range.
     if (g.gpu_freq_mhz >= 0 || g.vram_freq_mhz >= 0) {
       addSideBySide('Freq','gpu'+i+'FreqVal','gpu'+i+'FreqChart',
-                    'Mem Freq','gpu'+i+'MemFreqVal','gpu'+i+'MemFreqChart');
+                    'Mem Freq','gpu'+i+'MemFreqVal','gpu'+i+'MemFreqChart',
+                    'gpu_freq', 'gpu_memfreq');
       if (g.gpu_freq_mhz >= 0) {
         var frKey = 'gpu'+i+'FreqChart';
         if (!gpuCharts[frKey]) gpuCharts[frKey] = g.gpu_freq_max_mhz > 0
@@ -588,7 +697,7 @@ static const char* kHtmlPageBody3 = R"(
 
     // Row 3: Power (full width). Show row when power reading or limit exists.
     if (g.power_watts > 0) {
-      addFullRow('Power','gpu'+i+'PowVal','gpu'+i+'PowChart');
+      addFullRow('Power','gpu'+i+'PowVal','gpu'+i+'PowChart', 'gpu_power');
       var pKey = 'gpu'+i+'PowChart';
       if (!gpuCharts[pKey]) gpuCharts[pKey] = makeChart(pKey, C.gpuPower, Math.max(250, 400*1.1));
       document.getElementById('gpu'+i+'PowVal').textContent = g.power_watts.toFixed(1)+' W';
@@ -687,7 +796,7 @@ function llmRow(s) {
       parts.push(cell('VRAM', (s.vram_bytes / (1024*1024*1024)).toFixed(1), 'GB'));
   // The separator lives in CSS (.llm-row .llm-metric + .llm-metric), so the
   // cached card markup comparison in updateLlm() never has to care about it.
-  return '<div class="llm-row">' + parts.join('') + '</div>';
+  return '<div class="llm-row" data-vk="llm_text">' + parts.join('') + '</div>';
 }
 
 function updateLlm(d) {
@@ -761,19 +870,19 @@ function updateLlm(d) {
   var showTok = anyRate || llmTokChart !== null;
   var readouts = [];
   if (showTok)
-      readouts.push('<div class="val-row"><span class="lb-tok">Tokens/s</span>' +
+      readouts.push('<div class="val-row" data-vk="llm"><span class="lb-tok">Tokens/s</span>' +
                     ' <span class="val-val">' + tokSum.toFixed(1) +
                     (llmTokWin.length >= 2 ? ' avg ' + llmTokWinAvg.toFixed(1) : '') +
                     '</span></div>');
   if (gpuSum >= 0)
-      readouts.push('<div class="val-row"><span class="lb-gpu">LLM GPU</span>' +
+      readouts.push('<div class="val-row" data-vk="llm_gpu"><span class="lb-gpu">LLM GPU</span>' +
                     ' <span class="val-val">' + gpuSum.toFixed(0) + '%</span></div>');
   if (readouts.length > 0)
       html += '<div class="llm-pair-lb">' + readouts.join('') + '</div>';
   if (showTok || gpuSum >= 0) {
       html += '<div class="llm-pair">';
-      if (showTok)     html += '<canvas id="llmTokChart" class="chart"></canvas>';
-      if (gpuSum >= 0) html += '<canvas id="llmGpuChart" class="chart"></canvas>';
+      if (showTok)     html += '<canvas id="llmTokChart" class="chart" data-vk="llm"></canvas>';
+      if (gpuSum >= 0) html += '<canvas id="llmGpuChart" class="chart" data-vk="llm_gpu"></canvas>';
       html += '</div>';
   }
   // Palette of the two labels, once: written as custom properties on the
@@ -963,6 +1072,23 @@ if (typeof ResizeObserver !== 'undefined') {
     window.addEventListener('resize', function () { updateFlex(); redrawAll(); });
 }
 
+// View menu wiring: the button opens the dropdown, a click outside closes it
+// again.  Built once; the checkboxes re-apply the whole view on every change.
+(function () {
+    buildViewMenu();
+    var btn = document.getElementById('viewBtn');
+    var panel = document.getElementById('viewPanel');
+    if (!btn || !panel) return;
+    btn.addEventListener('click', function (ev) {
+        ev.stopPropagation();
+        panel.hidden = !panel.hidden;
+    });
+    document.addEventListener('click', function (ev) {
+        if (!panel.hidden && !panel.contains(ev.target)) panel.hidden = true;
+    });
+    applyView();
+})();
+
 // -- Fetch & refresh -------------------------------------------------------
 var connLost = false;
 function setConnLost(v) {
@@ -993,7 +1119,11 @@ async function fetchMetrics() {
       return;
     }
     setConnLost(false);
-    updateCpu(d); updateGpu(d); updateLlm(d); updateFlex();
+    updateCpu(d); updateGpu(d); updateLlm(d);
+    // The view gate runs after the data gates have written dataset.dataOk and
+    // before the equal-height solve counts the visible rows.
+    applyView();
+    updateFlex();
   } catch (e) {
     console.error('fetchMetrics: network error:', e);
     setConnLost(true);
@@ -1009,8 +1139,8 @@ fetchMetrics();
 std::string GetHtmlBody()
 {
     static const std::string s =
-        std::string(kHtmlPageBody1) + kHtmlPageBody2 + kHtmlPageBody3 +
-        kHtmlPageBody4;
+        std::string(kHtmlPageBody1) + kHtmlPageBody2 + kHtmlPageBody2b +
+        kHtmlPageBody3 + kHtmlPageBody4;
     return s;
 }
 
