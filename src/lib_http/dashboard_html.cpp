@@ -818,10 +818,13 @@ static const char* kHtmlPageBody4 = R"(
 // -- Exact layout: every chart gets the SAME pixel height. The free height of
 // .content is described by  F = sum(rows_i*(label+H) + overhead_i) + gaps,
 // where overhead_i is what a section spends on everything that is not a chart
-// (padding, GPU title strip, inner row gaps). Solving this for H and writing
-// the result as an explicit flex-basis makes all charts identical. Plain
-// proportional flex-grow cannot do it: it scales the fixed overheads too, so
-// sections with fewer rows (CPU, Total Power) got taller charts than GPUs.
+// (padding, GPU title strip, inner row gaps) and the LLM section's fixed part
+// (its text card and the pair label row) counts as one more overhead; its pair
+// row then claims H alone, without a label of its own. Solving this for H and
+// writing the result as an explicit flex-basis makes all charts identical.
+// Plain proportional flex-grow cannot do it: it scales the fixed overheads
+// too, so sections with fewer rows (CPU, Total Power) got taller charts than
+// GPUs.
 function cssNum(v) {                 // "8px" -> 8, anything else -> 0
     var n = parseFloat(v);
     return isFinite(n) ? n : 0;
@@ -901,18 +904,26 @@ function updateFlex() {
     var llmPair = null;
     if (llmSec && llmSec.offsetParent !== null) {
         llmPair = llmSec.querySelector('.llm-pair');
+        // fixedPart is offsetHeight minus the pair, so it already contains the
+        // pair's label row; the pair row below therefore claims only its chart
+        // height and never the label height again.  Counting the label twice is
+        // what left a dead band of one label height under the last section.
         fixed += llmSec.offsetHeight - (llmPair ? llmPair.offsetHeight : 0) +
                  cssNum(getComputedStyle(content).rowGap);
-        if (llmPair) totalRows += 1;
     }
 
     if (totalRows <= 0) return;
 
     // One common chart height: what is left after every label row, every
     // section overhead and every container gap is shared by all chart rows.
+    // The LLM pair row claims only its chart (its label sits in fixedPart), so
+    // with the pair visible the label heights of the group rows are taken out
+    // of the numerator and the pair joins the denominator without its label.
     // Clamped so a tiny window cannot produce a negative basis (sections then
     // shrink together, still without scrollbars).
-    var H = (F - fixed) / totalRows - valH;
+    var rowsAll = totalRows + (llmPair ? 1 : 0);
+    var H = (F - fixed - (llmPair ? valH * totalRows : 0)) / rowsAll -
+            (llmPair ? 0 : valH);
     if (H < 4) H = 4;
 
     groups.forEach(function(gr) {
