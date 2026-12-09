@@ -416,7 +416,7 @@ libwxbase3.2-1t64 (>= 3.2.4+dfsg), libwxgtk3.2-1t64 (>= 3.2.4+dfsg)
     "cpu_freq": "e040fb",
     "ram": "AEB4E1", "gpu_load": "e91e63", "gpu_temp": "00bcd4",
     "gpu_vram": "AEB4E1", "gpu_fan": "3154E1", "gpu_freq": "ab47bc",
-    "gpu_memfreq": "009688", "gpu_power": "ffc107",
+    "gpu_memfreq": "00e676", "gpu_power": "ffc107",
     "total_power": "ff5722", "llm": "03a9f4"
   },
   "backgrounds": {
