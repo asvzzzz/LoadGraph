@@ -105,7 +105,7 @@ static const char* kHtmlPageHead = R"(<!DOCTYPE html>
    @keyframes blinkWarn { 0%,100% { opacity:1; } 50% { opacity:0; } }
 
 </style>
-<script>window.__CFG={color:{cpuLoad:'%CPU_LOAD%',cpuTemp:'%CPU_TEMP%',cpuPower:'%CPU_POWER%',ram:'%RAM%',gpuLoad:'%GPU_LOAD%',gpuTemp:'%GPU_TEMP%',gpuVram:'%GPU_VRAM%',gpuFan:'%GPU_FAN%',gpuPower:'%GPU_POWER%',totalPower:'%TOTAL_POWER%',llm:'%LLM%'}};</script>
+<script>window.__CFG={color:{cpuLoad:'%CPU_LOAD%',cpuTemp:'%CPU_TEMP%',cpuPower:'%CPU_POWER%',ram:'%RAM%',gpuLoad:'%GPU_LOAD%',gpuTemp:'%GPU_TEMP%',gpuVram:'%GPU_VRAM%',gpuFan:'%GPU_FAN%',gpuFreq:'%GPU_FREQ%',gpuMemFreq:'%GPU_MEMFREQ%',gpuPower:'%GPU_POWER%',totalPower:'%TOTAL_POWER%',llm:'%LLM%'}};</script>
 </head>)";
 // Split into several literals to avoid MSVC C2026 on large raw strings.
 static const char* kHtmlPageBody1 = R"(<body>
@@ -434,7 +434,7 @@ function clearChartsFrom(sec) {
 // card that is gone, and a card index reused by a different adapter must not
 // inherit it. The key names match the ids built by addSideBySide/addFullRow.
 function dropGpuCharts(i) {
-  ['Load','Temp','Vram','Fan','Pow'].forEach(function(s) { delete gpuCharts['gpu'+i+s+'Chart']; });
+  ['Load','Temp','Vram','Fan','Freq','MemFreq','Pow'].forEach(function(s) { delete gpuCharts['gpu'+i+s+'Chart']; });
   delete gpuFanUnit[i];
 }
 
@@ -537,6 +537,27 @@ static const char* kHtmlPageBody3 = R"(
       if (!gpuCharts[fKey]) gpuCharts[fKey] = makeChart(fKey, C.gpuFan, 100);
       gpuCharts[fKey].push(g.fan_percent);
     } else { fvEl.textContent = 'N/A'; }
+
+    // Row 2b: Freq | Mem Freq - core and VRAM clock in MHz, the row between
+    // VRAM|Fan and Power, mirroring the GUI. Auto-scaled charts (the fourth
+    // argument): the metrics API carries no max-clock field, so the scale
+    // follows the data instead of a range that would clip a faster card.
+    if (g.gpu_freq_mhz >= 0 || g.vram_freq_mhz >= 0) {
+      addSideBySide('Freq','gpu'+i+'FreqVal','gpu'+i+'FreqChart',
+                    'Mem Freq','gpu'+i+'MemFreqVal','gpu'+i+'MemFreqChart');
+      if (g.gpu_freq_mhz >= 0) {
+        var frKey = 'gpu'+i+'FreqChart';
+        if (!gpuCharts[frKey]) gpuCharts[frKey] = makeChart(frKey, C.gpuFreq, 0, true);
+        document.getElementById('gpu'+i+'FreqVal').textContent = g.gpu_freq_mhz.toFixed(0)+' MHz';
+        gpuCharts[frKey].push(g.gpu_freq_mhz);
+      } else { document.getElementById('gpu'+i+'FreqVal').textContent = 'N/A'; }
+      if (g.vram_freq_mhz >= 0) {
+        var mrKey = 'gpu'+i+'MemFreqChart';
+        if (!gpuCharts[mrKey]) gpuCharts[mrKey] = makeChart(mrKey, C.gpuMemFreq, 0, true);
+        document.getElementById('gpu'+i+'MemFreqVal').textContent = g.vram_freq_mhz.toFixed(0)+' MHz';
+        gpuCharts[mrKey].push(g.vram_freq_mhz);
+      } else { document.getElementById('gpu'+i+'MemFreqVal').textContent = 'N/A'; }
+    }
 
     // Row 3: Power (full width). Show row when power reading or limit exists.
     if (g.power_watts > 0) {
@@ -989,6 +1010,8 @@ std::string RenderHtml(const char* head, const char* body, int port, const AppCo
         { "%GPU_TEMP%",    SafeHtmlColor(cfg.gpu_temp_color,    def.gpu_temp_color)    },
         { "%GPU_VRAM%",    SafeHtmlColor(cfg.gpu_vram_color,    def.gpu_vram_color)    },
         { "%GPU_FAN%",     SafeHtmlColor(cfg.gpu_fan_color,     def.gpu_fan_color)     },
+        { "%GPU_FREQ%",    SafeHtmlColor(cfg.gpu_freq_color,    def.gpu_freq_color)    },
+        { "%GPU_MEMFREQ%", SafeHtmlColor(cfg.gpu_memfreq_color, def.gpu_memfreq_color) },
         { "%GPU_POWER%",   SafeHtmlColor(cfg.gpu_power_color,   def.gpu_power_color)   },
         { "%TOTAL_POWER%", SafeHtmlColor(cfg.total_power_color, def.total_power_color) },
         { "%LLM%",         SafeHtmlColor(cfg.llm_color,         def.llm_color)         },
@@ -996,11 +1019,15 @@ std::string RenderHtml(const char* head, const char* body, int port, const AppCo
 
     std::string result;
     result.reserve(strlen(head) + strlen(body));
+    // The replacement count is derived from the table, not typed: a new colour
+    // key that forgets to bump a hand-written bound silently stays a %PLACEHOLDER%
+    // in the served page.
+    const int nReps = (int)(sizeof(reps) / sizeof(reps[0]));
     const char* p = head;
     while (*p)
     {
         bool matched = false;
-        for (int i = 0; i < 11; i++)
+        for (int i = 0; i < nReps; i++)
         {
             size_t len = strlen(reps[i].from);
             if (strncmp(p, reps[i].from, len) == 0)

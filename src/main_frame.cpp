@@ -461,11 +461,12 @@ void MainFrame::BuildGpuSection(wxBoxSizer* container, wxWindow* parent)
 	const std::vector<GpuData> gpus = MetricsGetGpus();
 	if (gpus.empty()) return;
 
-	// Five group toggles: one checkbox controls this metric type on ALL GPUs.
-	static const char* kGroupKeys[5] = {
-		"gpu_load", "gpu_temp", "gpu_vram", "gpu_fan", "gpu_power"
+	// Seven group toggles: one checkbox controls this metric type on ALL GPUs.
+	static const char* kGroupKeys[7] = {
+		"gpu_load", "gpu_temp", "gpu_vram", "gpu_fan",
+		"gpu_freq", "gpu_memfreq", "gpu_power"
 	};
-	for (int k = 0; k < 5; ++k)
+	for (int k = 0; k < 7; ++k)
 	{
 		const bool exists = std::any_of(
 			m_gpuGroupToggles.begin(), m_gpuGroupToggles.end(),
@@ -597,6 +598,43 @@ void MainFrame::BuildGpuSection(wxBoxSizer* container, wxWindow* parent)
 		{
 			// Same as row1: an orphan sizer would never be deleted.
 			delete row2;
+		}
+
+		// Row 2b: Freq + Mem Freq - the core and the VRAM clock in MHz, the
+		// two numbers that say whether a card is working, waiting for the bus
+		// or capped. Created only for cards whose driver reports the clock,
+		// like Temp and Fan: a chart that can never receive a point would sit
+		// there reading "--" for the whole run. Auto-scaled instead of a fixed
+		// range: GpuData carries no max-clock field, and adding one would mean
+		// a new read in every vendor monitor on both platforms.
+		wxBoxSizer* rowFreq = new wxBoxSizer(wxHORIZONTAL);
+		if (gpu.gpuFreqMhz >= 0.0)
+		{
+			data.freqGraph = new GraphPanel(parent, "Freq", "MHz");
+			data.freqGraph->SetColor(HexColor(m_cfg.gpu_freq_color));
+			data.freqGraph->SetBgColor(HexColor(m_cfg.chart_bg_color));
+			rowFreq->Add(data.freqGraph, (gpu.vramFreqMhz >= 0.0) ? 1 : 2,
+			          wxEXPAND | wxLEFT | wxRIGHT, 5);
+			addPanel("gpu_freq", data.freqGraph);
+		}
+		if (gpu.vramFreqMhz >= 0.0)
+		{
+			data.memFreqGraph = new GraphPanel(parent, "Mem Freq", "MHz");
+			data.memFreqGraph->SetColor(HexColor(m_cfg.gpu_memfreq_color));
+			data.memFreqGraph->SetBgColor(HexColor(m_cfg.chart_bg_color));
+			rowFreq->Add(data.memFreqGraph, (gpu.gpuFreqMhz >= 0.0) ? 1 : 2,
+			          wxEXPAND | wxLEFT | wxRIGHT, 5);
+			addPanel("gpu_memfreq", data.memFreqGraph);
+		}
+		if (rowFreq->GetItemCount() > 0)
+		{
+			container->Add(rowFreq, 1, wxEXPAND);
+			container->AddSpacer(5);
+		}
+		else
+		{
+			// Same as row1 and row2: an orphan sizer would never be deleted.
+			delete rowFreq;
 		}
 
 		// Row 3: Power (rounded up to the next multiple of 50 W).
@@ -766,6 +804,8 @@ void MainFrame::BuildViewMenu(wxMenuBar* menuBar, const std::map<std::string, bo
 		addToggle("gpu_temp",  "GPU Temp");
 		addToggle("gpu_vram",  "GPU VRAM");
 		addToggle("gpu_fan",   "GPU Fan");
+		addToggle("gpu_freq",  "GPU Freq");
+		addToggle("gpu_memfreq", "GPU Mem Freq");
 		addToggle("gpu_power", "GPU Power");
 	}
 
@@ -1143,6 +1183,8 @@ void MainFrame::OnTimer(wxTimerEvent&)
 			else if (gpu.fanRpm >= 0)
 				d.fanGraph->AddPoint(static_cast<double>(gpu.fanRpm));
 		}
+		if (d.freqGraph && gpu.gpuFreqMhz >= 0.0) d.freqGraph->AddPoint(gpu.gpuFreqMhz);
+		if (d.memFreqGraph && gpu.vramFreqMhz >= 0.0) d.memFreqGraph->AddPoint(gpu.vramFreqMhz);
 		if (d.powerGraph && gpu.powerWatts >= 0.0) d.powerGraph->AddPoint(gpu.powerWatts);
 
 		if (gpu.powerWatts > 0.0) totalWatts += gpu.powerWatts;

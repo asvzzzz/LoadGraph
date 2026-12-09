@@ -131,6 +131,11 @@ private:
         GraphPanel* tempGraph  = nullptr;
         GraphPanel* vramGraph  = nullptr;
         GraphPanel* fanGraph   = nullptr;
+        // Core and VRAM clock (MHz), the row between VRAM|Fan and Power. Both
+        // are created only for cards whose driver reports the clock, so either
+        // can stay null while the other does not.
+        GraphPanel* freqGraph     = nullptr;
+        GraphPanel* memFreqGraph  = nullptr;
         GraphPanel* powerGraph = nullptr;
         // Unit the fan panel was created with. Drivers may start or stop
         // reporting RPM later, but a panel must not change its scale and unit

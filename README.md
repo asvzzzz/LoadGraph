@@ -30,7 +30,7 @@ LoadGraph solves this: **all metrics for all GPUs are visible at once in a singl
 - **Header** — CPU model name on the left, system uptime on the right (the web dashboard uses the same header)
 - **CPU Load (%)** — overall processor utilization (`/proc/stat` delta-method on Linux, PDH `\\Processor(_Total)\\% Processor Time` on Windows)
 - **RAM Usage (GB)** — used memory with adaptive Y-axis
-- **GPU Load (%)** — per-GPU utilization (one section per detected NVIDIA or AMD GPU, titled with the card name; each section contains Load, VRAM, Temperature, Fan and Power graphs). NVIDIA titles carry the CUDA device index in parentheses - `(CUDA0)`, `(CUDA1)` - the same numbering LM Studio / llama.cpp shows; it is read from the CUDA driver (nvcuda.dll / libcuda.so.1, shipped with the graphics driver, no toolkit needed) because the CUDA enumeration order is not the PCI order
+- **GPU Load (%)** — per-GPU utilization (one section per detected NVIDIA or AMD GPU, titled with the card name; each section contains Load, VRAM, Temperature, Fan, Freq, Mem Freq and Power graphs). NVIDIA titles carry the CUDA device index in parentheses - `(CUDA0)`, `(CUDA1)` - the same numbering LM Studio / llama.cpp shows; it is read from the CUDA driver (nvcuda.dll / libcuda.so.1, shipped with the graphics driver, no toolkit needed) because the CUDA enumeration order is not the PCI order
 - **VRAM (GB)** — video memory used on each card
 - **Temperature (°C)** — GPU temperature; CPU temperature on Windows via MSR (IA32_THERM_STATUS 0x19C, per-family Tjmax: 84 for Haswell-E/EP, 85 for Broadwell-EP, 100 for Skylake and newer); red alarm line above 80°C
 - **Fan (RPM / %)** — GPU and CPU fan in RPM; the GPU fan falls back to percent only when the driver reports no tachometer value (NVIDIA drivers older than NVML 12.4 / R550). The chart scale is the fan maximum reported by the card, otherwise a shared 0..3000 RPM range
@@ -414,7 +414,8 @@ The file is plain JSON in UTF-8. A leading byte order mark is skipped (and menti
   "colors": {
     "cpu_load": "76B900", "cpu_temp": "00bcd4", "cpu_power": "ffc107",
     "ram": "AEB4E1", "gpu_load": "e91e63", "gpu_temp": "00bcd4",
-    "gpu_vram": "AEB4E1", "gpu_fan": "3154E1", "gpu_power": "ffc107",
+    "gpu_vram": "AEB4E1", "gpu_fan": "3154E1", "gpu_freq": "ab47bc",
+    "gpu_memfreq": "009688", "gpu_power": "ffc107",
     "total_power": "ff5722", "llm": "03a9f4"
   },
   "backgrounds": {

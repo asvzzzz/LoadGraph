@@ -22,6 +22,8 @@ struct AppConfig
     std::string gpu_vram_color   = "AEB4E1";
     std::string gpu_name_color   = "76B900";  // GPU title labels (green, matches web dashboard)
     std::string gpu_fan_color    = "3154E1";
+    std::string gpu_freq_color   = "ab47bc";  // GPU core clock chart, MHz
+    std::string gpu_memfreq_color = "009688"; // GPU VRAM clock chart, MHz
     std::string gpu_power_color  = "ffc107";
     std::string total_power_color = "ff5722";
     std::string llm_color        = "03a9f4";  // LLM tokens/s charts

@@ -649,6 +649,8 @@ AppConfig LoadAppConfig()
                 else if (ck == "gpu_temp")     cfg.gpu_temp_color     = cv;
                 else if (ck == "gpu_vram")     cfg.gpu_vram_color     = cv;
                 else if (ck == "gpu_fan")      cfg.gpu_fan_color      = cv;
+                else if (ck == "gpu_freq")     cfg.gpu_freq_color     = cv;
+                else if (ck == "gpu_memfreq")  cfg.gpu_memfreq_color  = cv;
                 else if (ck == "gpu_power")    cfg.gpu_power_color    = cv;
                 else if (ck == "total_power")  cfg.total_power_color  = cv;
                 else if (ck == "cpu_name")     cfg.cpu_name_color     = cv;
@@ -785,6 +787,8 @@ void SaveAppConfig(const AppConfig& cfg)
     out += "    \"gpu_temp\":     " + EmitJsonString(cfg.gpu_temp_color)      + ",\n";
     out += "    \"gpu_vram\":     " + EmitJsonString(cfg.gpu_vram_color)      + ",\n";
     out += "    \"gpu_fan\":      " + EmitJsonString(cfg.gpu_fan_color)       + ",\n";
+    out += "    \"gpu_freq\":     " + EmitJsonString(cfg.gpu_freq_color)      + ",\n";
+    out += "    \"gpu_memfreq\":  " + EmitJsonString(cfg.gpu_memfreq_color)   + ",\n";
     out += "    \"gpu_power\":    " + EmitJsonString(cfg.gpu_power_color)     + ",\n";
     out += "    \"total_power\":  " + EmitJsonString(cfg.total_power_color)   + ",\n";
     out += "    \"cpu_name\":     " + EmitJsonString(cfg.cpu_name_color)      + ",\n";
