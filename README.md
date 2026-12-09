@@ -4,7 +4,7 @@ Real-time system resource monitor tailored for visual oversight of local LLM wor
 
 [Версия на русском языке](README_rus.md)
 
-**Version:** 1.0.2
+**Version:** 1.0.3
 
 ## Download
 
@@ -337,7 +337,7 @@ sudo apt install ../loadgraph_*_amd64.deb
 
 `dpkg-buildpackage -us -uc -b` builds the binary package only, which is what a
 git clone supports. A source package (`-S`) additionally needs an
-`loadgraph_1.0.2.orig.tar.gz` next to the tree, built from the same upstream
+`loadgraph_1.0.3.orig.tar.gz` next to the tree, built from the same upstream
 content without `debian/`; `dpkg-source` refuses to invent one.
 
 The package installs what the CMake install rules install:

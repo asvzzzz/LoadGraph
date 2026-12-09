@@ -1,3 +1,41 @@
+loadgraph (1.0.3-1) noble; urgency=medium
+
+  * CPU section: a full-width Freq (MHz) chart now sits between the RAM|Fan
+    row and CPU Power on both platforms, with no kernel driver and no
+    elevation.  Windows reads the PDH counter "Processor Information\%
+    Processor Performance" - the percentage of the nominal clock the same
+    source Task Manager's speed readout comes from - and multiplies it by the
+    nominal clock from WMI; the counter takes PDH_FMT_LARGE|NOSCALE and
+    delivers the percentage as an integer in largeValue, measured 128-141 %
+    while loading one core of a 2201 MHz part.  It gets its own PDH query,
+    primed with one baseline collect like the load counter, so the first tick
+    reports N/A instead of PDH_CSTATUS_NO_MACHINE.  Linux averages the
+    per-core "cpu MHz" lines of /proc/cpuinfo, measured live on real hardware
+    from 3894 down to 799 MHz across a load cycle on an i5-12400; a WSL2
+    guest is handed a constant value by the hypervisor and reports it as-is.
+    The value flows into loadgraph.jsonl (cpu.freq) and the HTTP endpoint
+    (cpu_freq_mhz); the web dashboard mirrors the row, auto-scaled; View menu
+    entry "CPU Freq" and config colour cpu_freq (default e040fb).  RAM
+    frequency is deliberately not charted: the only user-level Windows source
+    (WMI Win32_PhysicalMemory) is constant per boot and the Linux one needs
+    root, which this app never asks for.
+  * GPU Freq / Mem Freq charts now scale to the card's maximum clock when the
+    driver reports one, the pattern the fan chart already uses for iMaxRPM:
+    NVIDIA via nvmlDeviceGetMaxClockInfo on both platforms, Intel core via
+    gt_max_freq_mhz on Linux.  Before, a card idling in its deep P-state
+    defined the whole axis - the 4060 Ti spends 93 % of 43 k history samples
+    below 400 MHz (mostly exactly 210, its P8 clock) and drew a flat line at
+    the top of a 231 MHz scale while the silicon boosts to 3105.  AMD and the
+    NVAPI/IGCL fallbacks have no verified max-clock source - ADL's
+    ADLOD6CurrentStatus carries no such field - and keep auto-scaling rather
+    than guessing a range.  The HTTP endpoint carries gpu_freq_max_mhz /
+    vram_freq_max_mhz; the jsonl history is unchanged - like fan_max_rpm, a
+    chart scale is a property of the viewer, not of the measurement.
+  * Version metadata moved to 1.0.3: VERSION, the CMake project version and
+    the two man pages.
+
+ -- Sergey Andyk <asvzzz@narod.ru>  Wed, 09 Dec 2026 20:30:00 +0700
+
 loadgraph (1.0.2-1) noble; urgency=medium
 
   * GPU section: the core and the VRAM clock get their own charts.  A row
