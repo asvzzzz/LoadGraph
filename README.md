@@ -4,11 +4,11 @@ Real-time system resource monitor tailored for visual oversight of local LLM wor
 
 [Версия на русском языке](README_rus.md)
 
-**Version:** 1.0.1
+**Version:** 1.0.2
 
 ## Download
 
-Pre-built binaries are attached to every [GitHub release](https://github.com/asvzzzz/LoadGraph/releases): a Windows x64 zip holding the GUI and the console build (no installation required) and a `.deb` for Debian/Ubuntu. The Windows archive is mirrored at [andyk.ru/files/LoadGraph.zip](https://andyk.ru/files/LoadGraph.zip). Extract it and run `LoadGraphGUI.exe` - the console build is `LoadGraphTTY.exe`. The binary is self-contained: the C runtime is linked statically, so *no* "Visual C++ Redistributable" has to be installed and nothing is copied next to the executable. Place a WinRing0-compatible `.sys` file next to the executable for CPU temperature and fan RPM monitoring (see [Driver](#driver)).
+Pre-built binaries are attached to every [GitHub release](https://github.com/asvzzzz/LoadGraph/releases): a Windows x64 zip holding the GUI and the console build (no installation required) and a `.deb` for Debian/Ubuntu. GitHub is the only distribution point: extract the archive and run `LoadGraphGUI.exe` - the console build is `LoadGraphTTY.exe`. The binary is self-contained: the C runtime is linked statically, so *no* "Visual C++ Redistributable" has to be installed and nothing is copied next to the executable. Place a WinRing0-compatible `.sys` file next to the executable for CPU temperature and fan RPM monitoring (see [Driver](#driver)).
 
 > **Windows 7 note:** the x64 build runs on Windows 7 SP1 and later. Windows 7 RTM (no service pack) is not supported, and the console version (`LoadGraphTTY`) relies on ANSI escape sequences that the Windows 7 console does not understand - use the GUI there.
 
@@ -335,7 +335,7 @@ sudo apt install ../loadgraph_*_amd64.deb
 
 `dpkg-buildpackage -us -uc -b` builds the binary package only, which is what a
 git clone supports. A source package (`-S`) additionally needs an
-`loadgraph_1.0.1.orig.tar.gz` next to the tree, built from the same upstream
+`loadgraph_1.0.2.orig.tar.gz` next to the tree, built from the same upstream
 content without `debian/`; `dpkg-source` refuses to invent one.
 
 The package installs what the CMake install rules install:

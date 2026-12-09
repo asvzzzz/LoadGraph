@@ -1,3 +1,30 @@
+loadgraph (1.0.2-1) noble; urgency=medium
+
+  * GPU section: the core and the VRAM clock get their own charts.  A row
+    between VRAM|Fan and Power now shows Freq (core) and Mem Freq (VRAM clock)
+    in MHz, auto-scaled, on every card whose driver reports the clocks - which
+    all three vendors' monitors have done since the fields joined the history
+    file.  The numbers were already collected, normalized and published in
+    loadgraph.jsonl ("clk"/"memclk") and on the HTTP endpoint
+    (gpu_freq_mhz/vram_freq_mhz); what was missing was a place where the eye
+    could see them, and without one a card holding 60-75 % "utilization" at
+    31 W of a 165 W limit is indistinguishable from an idle card - only the
+    frequency says which of the two it is.  Two View menu entries, "GPU Freq"
+    and "GPU Mem Freq", one per metric type like the existing groups, and two
+    config colours, gpu_freq and gpu_memfreq, with defaults so an old
+    loadgraph.cfg keeps loading.  The web dashboard mirrors the row with two
+    more chart cells per GPU, auto-scaled through makeChart's existing fourth
+    argument; its colour placeholder loop now derives its bound from the
+    replacement table instead of a typed count, which a new colour would have
+    left one entry short of.  The console build is unchanged.
+  * README: the download paragraph no longer names the andyk.ru mirror.  GitHub
+    releases are the only distribution point now, so a second address for the
+    same archive was a second place to be wrong about which build is current.
+  * Version metadata moved to 1.0.2: VERSION, the CMake project version and
+    the two man pages.
+
+ -- Sergey Andyk <asvzzz@narod.ru>  Wed, 09 Dec 2026 16:22:00 +0700
+
 loadgraph (1.0.1-1) noble; urgency=medium
 
   * New upstream version 1.0.1 - the first release published as a release, with
