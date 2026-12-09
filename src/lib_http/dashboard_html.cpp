@@ -1049,6 +1049,30 @@ function updateFlex() {
         var basis = H + 'px';
         if (llmPair.style.flexBasis !== basis) llmPair.style.flex = '0 1 ' + basis;
     }
+
+    // Correction pass: the solved basis can miss the free space by a few px
+    // (font metrics landing after the first solve, a solve that ran while the
+    // tab was hidden, a label row measured before its text existed).  Measure
+    // what the layout actually took and hand the remainder back to the chart
+    // rows, so no state of the world can leave an empty band inside or under
+    // the sections.  Reading offsetHeight after the style writes forces one
+    // reflow per tick - the same cost the blockInfo probes already pay.
+    var blocks = groups.length + (llmSec && llmSec.offsetParent !== null ? 1 : 0);
+    var taken = 0;
+    groups.forEach(function(gr) { taken += gr.el.offsetHeight; });
+    if (llmSec && llmSec.offsetParent !== null) taken += llmSec.offsetHeight;
+    taken += cssNum(getComputedStyle(content).rowGap) * Math.max(0, blocks - 1);
+    var resid = F - taken;
+    if (resid > 1 || resid < -1) {
+        H = Math.max(4, H + resid / Math.max(1, rowsAll));
+        groups.forEach(function(gr) {
+            gr.el.style.flex = '0 1 ' + (gr.rows * (valH + H) + gr.oh) + 'px';
+            gr.parts.forEach(function(p) {
+                p.el.style.flex = '0 1 ' + (p.rows * (valH + H) + p.oh) + 'px';
+            });
+        });
+        if (llmPair) llmPair.style.flex = '0 1 ' + H + 'px';
+    }
 }
 
 function redrawAll() {
@@ -1071,6 +1095,12 @@ if (typeof ResizeObserver !== 'undefined') {
 } else {
     window.addEventListener('resize', function () { updateFlex(); redrawAll(); });
 }
+// A solve that ran while the tab was hidden measured a zero or stale free
+// height and its basis can linger in the DOM; redo it the moment the tab
+// becomes visible again so the layout never keeps a hidden-tab artifact.
+document.addEventListener('visibilitychange', function () {
+    if (!document.hidden) { updateFlex(); redrawAll(); }
+});
 
 // View menu wiring: the button opens the dropdown, a click outside closes it
 // again.  Built once; the checkboxes re-apply the whole view on every change.
@@ -1119,15 +1149,47 @@ async function fetchMetrics() {
       return;
     }
     setConnLost(false);
-    updateCpu(d); updateGpu(d); updateLlm(d);
+    // One failing section must not starve the others and must not be
+    // mislabelled as a network problem: each updater runs on its own, and a
+    // failure is reported on the page once (and in the console) instead of
+    // freezing that section's canvas and rows in silence.
+    var tickErr = null;
+    [function () { updateCpu(d); },
+     function () { updateGpu(d); },
+     function () { updateLlm(d); }].forEach(function (fn) {
+      try { fn(); } catch (e) { if (!tickErr) tickErr = e; }
+    });
     // The view gate runs after the data gates have written dataset.dataOk and
     // before the equal-height solve counts the visible rows.
     applyView();
     updateFlex();
+    if (tickErr) reportTickError(tickErr);
   } catch (e) {
     console.error('fetchMetrics: network error:', e);
     setConnLost(true);
   }
+}
+
+// Show an update failure once per distinct message, under the connection
+// warning: a frozen chart with a visible reason beats a frozen chart in
+// silence, and the message is what a bug report needs.
+var tickErrShown = '';
+function reportTickError(e) {
+  var msg = String(e && e.message ? e.message : e);
+  console.error('dashboard update failed:', e);
+  if (msg === tickErrShown) return;
+  tickErrShown = msg;
+  var el = document.getElementById('tickWarn');
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'tickWarn';
+    el.style.cssText = 'color:#ff8a80;font-size:11px;white-space:nowrap;' +
+                       'overflow:hidden;text-overflow:ellipsis';
+    var cw = document.getElementById('connWarn');
+    (cw && cw.parentNode ? cw.parentNode : document.body)
+        .insertBefore(el, cw ? cw.nextSibling : null);
+  }
+  el.textContent = 'Update error: ' + msg.slice(0, 160);
 }
 updateFlex();
 setInterval(fetchMetrics, 1000);
