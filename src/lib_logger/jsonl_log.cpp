@@ -153,7 +153,8 @@ void JsonlLogSnapshot(const CpuData& cpu, const RamData& ram,
     json += "\"temp\":" + Num(cpu.temperature) + ",";
     json += "\"fan\":" + std::to_string(cpu.fanRpm) + ",";
     json += "\"power\":" + Num(cpu.powerWatts) + ",";
-    json += "\"tdp\":" + Num(cpu.tdpWatts) + "},";
+    json += "\"tdp\":" + Num(cpu.tdpWatts) + ",";
+    json += "\"freq\":" + Num(cpu.freqMhz) + "},";
     json += "\"ram\":{\"load\":" + Num(ram.loadPercent) + ",";
     json += "\"total\":" + Num(static_cast<double>(ram.totalBytes) / (1024.0*1024*1024)) + ",";
     // free > total (inconsistent counters) would wrap the unsigned difference

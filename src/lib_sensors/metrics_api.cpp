@@ -94,6 +94,7 @@ void MetricsGetCpu(CpuData& out)
     out.cpuName = m.cpuName;
     out.powerWatts    = m.powerWatts;
     out.tdpWatts      = m.tdpWatts;
+    out.freqMhz       = m.freqMhz;
 }
 
 void MetricsGetRam(RamData& out)

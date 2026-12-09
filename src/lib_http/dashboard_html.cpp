@@ -105,7 +105,7 @@ static const char* kHtmlPageHead = R"(<!DOCTYPE html>
    @keyframes blinkWarn { 0%,100% { opacity:1; } 50% { opacity:0; } }
 
 </style>
-<script>window.__CFG={color:{cpuLoad:'%CPU_LOAD%',cpuTemp:'%CPU_TEMP%',cpuPower:'%CPU_POWER%',ram:'%RAM%',gpuLoad:'%GPU_LOAD%',gpuTemp:'%GPU_TEMP%',gpuVram:'%GPU_VRAM%',gpuFan:'%GPU_FAN%',gpuFreq:'%GPU_FREQ%',gpuMemFreq:'%GPU_MEMFREQ%',gpuPower:'%GPU_POWER%',totalPower:'%TOTAL_POWER%',llm:'%LLM%'}};</script>
+<script>window.__CFG={color:{cpuLoad:'%CPU_LOAD%',cpuTemp:'%CPU_TEMP%',cpuPower:'%CPU_POWER%',cpuFreq:'%CPU_FREQ%',ram:'%RAM%',gpuLoad:'%GPU_LOAD%',gpuTemp:'%GPU_TEMP%',gpuVram:'%GPU_VRAM%',gpuFan:'%GPU_FAN%',gpuFreq:'%GPU_FREQ%',gpuMemFreq:'%GPU_MEMFREQ%',gpuPower:'%GPU_POWER%',totalPower:'%TOTAL_POWER%',llm:'%LLM%'}};</script>
 </head>)";
 // Split into several literals to avoid MSVC C2026 on large raw strings.
 static const char* kHtmlPageBody1 = R"(<body>
@@ -136,6 +136,11 @@ static const char* kHtmlPageBody1 = R"(<body>
       <div class="val-row">Fan <span class="val-val" id="fanVal">N/A</span></div>
       <canvas id="fanChart" class="chart"></canvas>
     </div>
+  </div>
+  <!-- Row 2b: Freq (full width, shown once a frequency reading exists) -->
+  <div class="full-row" id="cpuFreqRow" style="display:none">
+    <div class="val-row">Freq <span class="val-val" id="cpuFreqVal">N/A</span></div>
+    <canvas id="freqChart" class="chart"></canvas>
   </div>
   <!-- Row 3: Power (full width, shown only when TDP > 0) -->
   <div class="full-row" id="cpuPowerRow" style="display:none">
@@ -263,6 +268,7 @@ let cpuChart      = makeChart('cpuChart',       C.cpuLoad,   100);
 let ramChart      = makeChart('ramChart',       C.ram,       128);
 let tempChart     = makeChart('tempChart',      C.cpuTemp,   100);
 let powerChart    = null;
+let freqChart     = null;
 let fanChart      = null;
 let totalPowerChart = null;
 let llmGpuChart   = null;   // summed LLM-process GPU % (fixed-height strip)
@@ -345,6 +351,19 @@ function updateCpu(d) {
   document.getElementById('ramUsedVal').textContent = ramGb.toFixed(1) + ' GB';
   ramChart.push(ramGb);
   ramChart.ymax = Math.max(totGb, ramChart.ymax || totGb);
+
+  // CPU Freq - row shown once a reading exists; auto-scaled, because the clock
+  // moves over the whole range of the silicon and a fixed scale would clip it.
+  var fqRow = document.getElementById('cpuFreqRow');
+  if (d.cpu_freq_mhz >= 0) {
+    fqRow.style.display = '';
+    if (!freqChart) freqChart = makeChart('freqChart', C.cpuFreq, 0, true);
+    document.getElementById('cpuFreqVal').textContent =
+        d.cpu_freq_mhz.toFixed(0) + ' MHz';
+    freqChart.push(d.cpu_freq_mhz);
+  } else {
+    fqRow.style.display = 'none';
+  }
 
   // CPU Power - row shown whenever TDP is known OR a real power reading exists.
   var ppRow = document.getElementById('cpuPowerRow');
@@ -1005,6 +1024,7 @@ std::string RenderHtml(const char* head, const char* body, int port, const AppCo
         { "%CPU_LOAD%",    SafeHtmlColor(cfg.cpu_load_color,    def.cpu_load_color)    },
         { "%CPU_TEMP%",    SafeHtmlColor(cfg.cpu_temp_color,    def.cpu_temp_color)    },
         { "%CPU_POWER%",   SafeHtmlColor(cfg.cpu_power_color,   def.cpu_power_color)   },
+        { "%CPU_FREQ%",    SafeHtmlColor(cfg.cpu_freq_color,    def.cpu_freq_color)    },
         { "%RAM%",         SafeHtmlColor(cfg.ram_color,         def.ram_color)         },
         { "%GPU_LOAD%",    SafeHtmlColor(cfg.gpu_load_color,    def.gpu_load_color)    },
         { "%GPU_TEMP%",    SafeHtmlColor(cfg.gpu_temp_color,    def.gpu_temp_color)    },

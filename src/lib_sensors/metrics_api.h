@@ -70,6 +70,8 @@ struct CpuData {
 #endif
     double  powerWatts   = -1.0;
     double  tdpWatts     = -1.0;
+    // Effective CPU frequency in MHz, -1.0 = N/A. See CpuMetrics::freqMhz.
+    double  freqMhz      = -1.0;
 };
 
 struct RamData {

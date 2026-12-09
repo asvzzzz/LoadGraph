@@ -644,6 +644,7 @@ AppConfig LoadAppConfig()
                 if      (ck == "cpu_load")     cfg.cpu_load_color     = cv;
                 else if (ck == "cpu_temp")     cfg.cpu_temp_color     = cv;
                 else if (ck == "cpu_power")    cfg.cpu_power_color    = cv;
+                else if (ck == "cpu_freq")     cfg.cpu_freq_color     = cv;
                 else if (ck == "ram")          cfg.ram_color          = cv;
                 else if (ck == "gpu_load")     cfg.gpu_load_color     = cv;
                 else if (ck == "gpu_temp")     cfg.gpu_temp_color     = cv;
@@ -782,6 +783,7 @@ void SaveAppConfig(const AppConfig& cfg)
     out += "    \"cpu_load\":     " + EmitJsonString(cfg.cpu_load_color)      + ",\n";
     out += "    \"cpu_temp\":     " + EmitJsonString(cfg.cpu_temp_color)      + ",\n";
     out += "    \"cpu_power\":    " + EmitJsonString(cfg.cpu_power_color)     + ",\n";
+    out += "    \"cpu_freq\":     " + EmitJsonString(cfg.cpu_freq_color)      + ",\n";
     out += "    \"ram\":          " + EmitJsonString(cfg.ram_color)           + ",\n";
     out += "    \"gpu_load\":     " + EmitJsonString(cfg.gpu_load_color)      + ",\n";
     out += "    \"gpu_temp\":     " + EmitJsonString(cfg.gpu_temp_color)      + ",\n";

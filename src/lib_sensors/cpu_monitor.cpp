@@ -219,6 +219,12 @@ CpuMonitor::~CpuMonitor()
         m_pdhQuery = nullptr;
         m_pdhCounter = nullptr;
     }
+    if (m_pdhFreqQuery)
+    {
+        PdhCloseQuery(m_pdhFreqQuery);
+        m_pdhFreqQuery = nullptr;
+        m_pdhFreqCounter = nullptr;
+    }
 }
 
 void CpuMonitor::GetMetrics(CpuMetrics& out)
@@ -239,6 +245,7 @@ void CpuMonitor::GetMetrics(CpuMetrics& out)
 #endif
     out.powerWatts    = m_metrics.powerWatts;
     out.tdpWatts      = m_metrics.tdpWatts;
+    out.freqMhz       = m_metrics.freqMhz;
 }
 
 // Sample the CPU load right now via PDH. This is called from the GUI thread
@@ -335,6 +342,109 @@ static int ReadSuperIoFanRpm(uint16_t base, bool verbose, int forcedChannel);
 static constexpr int kWmiRetryTicks = 30;
 // Re-read period of the Super I/O fan tachometers in polling ticks.
 static constexpr int kSuperIoRefreshTicks = 1;
+
+// Nominal clock in MHz from WMI, the anchor the performance percentage is
+// multiplied by. 0 when WMI does not answer or reports nothing usable.
+uint32_t CpuMonitor::QueryBaseClockMhz()
+{
+    double v = -1.0;
+    if (QueryWmiValueRaw(L"root\\cimv2",
+                         L"SELECT MaxClockSpeed FROM Win32_Processor",
+                         L"MaxClockSpeed", v) && v > 0.0)
+        return static_cast<uint32_t>(v);
+    return 0;
+}
+
+// Effective CPU frequency in MHz. The source is the PDH counter
+// "Processor Information\% Processor Performance" - the percentage of the
+// nominal clock, the same reading Task Manager's speed indicator comes from -
+// multiplied by the nominal clock from WMI. No kernel driver and no elevation:
+// a plain user process reads the counter. PDH_FMT_LARGE | PDH_FMT_NOSCALE is
+// the format this counter delivers: the percentage arrives as an integer in
+// largeValue (measured: 128..141 while one core loaded on a 2201 MHz nominal
+// part, matching Task Manager's turbo readout); a percentage outside 1..300
+// is a provider glitch and stays N/A for that tick.
+double CpuMonitor::SampleFrequency()
+{
+    if (!m_pdhFreqTried)
+    {
+        m_pdhFreqTried = true;
+        // PdhAddEnglishCounterW is locale independent; PDH reports failures in
+        // the return codes only, so log them like the load counter does.
+        const DWORD openRc = PdhOpenQueryW(nullptr, 0, &m_pdhFreqQuery);
+        const DWORD addRc  = (openRc == ERROR_SUCCESS)
+            ? PdhAddEnglishCounterW(m_pdhFreqQuery,
+                  L"\\Processor Information(_Total)\\% Processor Performance",
+                  0, &m_pdhFreqCounter)
+            : openRc;
+        if (openRc == ERROR_SUCCESS && addRc == ERROR_SUCCESS)
+        {
+            // Prime the counter: the first collect only establishes a baseline
+            // and formatting before a second collect fails with
+            // PDH_CSTATUS_NO_MACHINE (measured), so this tick reports N/A -
+            // exactly the pattern the load counter above follows.
+            PdhCollectQueryData(m_pdhFreqQuery);
+            LOGI("PDH freq counter initialized.");
+            return -1.0;
+        }
+        LOGI("PDH freq counter FAILED (open=%lu add=%lu).", openRc, addRc);
+        if (m_pdhFreqQuery) { PdhCloseQuery(m_pdhFreqQuery); m_pdhFreqQuery = nullptr; }
+        m_pdhFreqCounter = nullptr;
+    }
+
+    if (m_freqBaseMhz == 0 && !m_freqBaseTried)
+    {
+        m_freqBaseTried = true;
+        m_freqBaseMhz   = QueryBaseClockMhz();
+    }
+    if (m_pdhFreqQuery == nullptr || m_pdhFreqCounter == nullptr ||
+        m_freqBaseMhz == 0)
+    {
+        if (!m_freqFailLogged)
+        {
+            m_freqFailLogged = true;
+            LOGI("CPU freq: unavailable (no performance counter or no nominal clock).");
+        }
+        return -1.0;
+    }
+
+    if (PdhCollectQueryData(m_pdhFreqQuery) != ERROR_SUCCESS)
+        return -1.0;
+
+    PDH_FMT_COUNTERVALUE v{};
+    if (PdhGetFormattedCounterValue(m_pdhFreqCounter,
+            PDH_FMT_LARGE | PDH_FMT_NOSCALE, nullptr, &v) != ERROR_SUCCESS ||
+        (v.CStatus != PDH_CSTATUS_VALID_DATA && v.CStatus != PDH_CSTATUS_NEW_DATA))
+    {
+        if (!m_freqFailLogged)
+        {
+            m_freqFailLogged = true;
+            LOGI("CPU freq: counter data unavailable (cstatus=%lu).", v.CStatus);
+        }
+        return -1.0;
+    }
+
+    const double pct = static_cast<double>(v.largeValue);
+    if (!(pct > 1.0) || pct > 300.0)
+    {
+        if (!m_freqFailLogged)
+        {
+            m_freqFailLogged = true;
+            LOGI("CPU freq: implausible percentage %lld (cstatus=%lu).",
+                 v.largeValue, v.CStatus);
+        }
+        return -1.0;   // NaN-safe lower bound; no sane clock outside 3x nominal
+    }
+
+    const double mhz = pct * static_cast<double>(m_freqBaseMhz) / 100.0;
+    if (!m_freqLogged)
+    {
+        m_freqLogged = true;
+        LOGI("CPU freq: %.0f MHz (%.0f %% of a %u MHz nominal clock).",
+             mhz, pct, m_freqBaseMhz);
+    }
+    return mhz;
+}
 
 void CpuMonitor::Collect()
 {
@@ -583,6 +693,11 @@ void CpuMonitor::Collect()
         }
     }
 
+    // Effective CPU frequency (performance percentage times the nominal clock).
+    // Written unconditionally below: a tick without a usable counter reading
+    // reports N/A instead of freezing the last value on screen.
+    const double freq = SampleFrequency();
+
     // All writes to m_metrics must hold the mutex: GetMetrics() reads it from
     // the GUI thread (data race otherwise).
     {
@@ -590,6 +705,7 @@ void CpuMonitor::Collect()
         m_metrics.uptimeMs = GetTickCount64();
         if (filled & 1u) m_metrics.temperature = temp;
         if (filled & 2u) m_metrics.fanRpm      = fan;
+        m_metrics.freqMhz  = freq;
         if (power > 0.0)
         {
             m_metrics.powerWatts = power;

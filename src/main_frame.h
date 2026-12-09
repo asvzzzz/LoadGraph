@@ -94,6 +94,10 @@ private:
     // ---- CPU sensor panels ----
     GraphPanel* m_cpuTempGraph  = nullptr;
     GraphPanel* m_cpuFanGraph   = nullptr;
+    // Effective CPU frequency (MHz). Always created, like the Load chart: the
+    // counter needs two ticks to produce a value, so at build time there is
+    // none, and an empty chart reading "--" tells the truth until then.
+    GraphPanel* m_cpuFreqGraph  = nullptr;
 
     // Sizer of the CPU RAM row (the slot a GPU VRAM chart occupies). Kept
     // because the fan chart can appear later: a sensor may start reporting

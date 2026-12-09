@@ -438,6 +438,20 @@ void MainFrame::BuildCpuSection(wxBoxSizer* container, wxWindow* parent)
 	container->Add(row2, 1, wxEXPAND);
 	container->AddSpacer(5);
 
+	// Row 2b: CPU Freq (MHz), full width. Always created, like the Load chart:
+	// the performance counter needs two ticks to produce a value, so at build
+	// time there is none, and an empty chart reading "--" tells the truth until
+	// then. Auto-scaled: the clock moves over the whole range of the silicon
+	// and a fixed range would clip turbo or flatten idle.
+	wxBoxSizer* rowFreq = new wxBoxSizer(wxHORIZONTAL);
+	m_cpuFreqGraph = new GraphPanel(parent, "Freq", "MHz");
+	m_cpuFreqGraph->SetColor(HexColor(m_cfg.cpu_freq_color));
+	m_cpuFreqGraph->SetBgColor(HexColor(m_cfg.chart_bg_color));
+	rowFreq->Add(m_cpuFreqGraph, 1, wxEXPAND | wxLEFT | wxRIGHT, 5);
+	m_viewToggles["cpu_freq"] = m_cpuFreqGraph;
+	container->Add(rowFreq, 1, wxEXPAND);
+	container->AddSpacer(5);
+
 	// Row 3: CPU Power (only when a TDP or a real power sensor is known).
 	if (cpuInit.tdpWatts > 0.0)
 	{
@@ -794,6 +808,7 @@ void MainFrame::BuildViewMenu(wxMenuBar* menuBar, const std::map<std::string, bo
 	if (m_viewToggles.count("ram"))       addToggle("ram",       "System RAM");
 	if (m_viewToggles.count("cpu_power")) addToggle("cpu_power", "CPU Power");
 	if (m_viewToggles.count("cpu_temp"))  addToggle("cpu_temp",  "CPU Temp");
+	if (m_viewToggles.count("cpu_freq"))  addToggle("cpu_freq",  "CPU Freq");
 	if (m_viewToggles.count("fan"))       addToggle("fan",       "CPU Fan");
 
 	const bool anyGpu = !m_gpuGroupToggles.empty();
@@ -1155,6 +1170,8 @@ void MainFrame::OnTimer(wxTimerEvent&)
 		m_cpuTempGraph->AddPoint(cpu.temperature);
 	if (m_cpuFanGraph && cpu.fanRpm > 0)
 		m_cpuFanGraph->AddPoint(static_cast<double>(cpu.fanRpm));
+	if (m_cpuFreqGraph && cpu.freqMhz >= 0.0)
+		m_cpuFreqGraph->AddPoint(cpu.freqMhz);
 
 	// GPU graphs + total power accumulator.
 	double totalWatts = (cpu.powerWatts > 0.0) ? cpu.powerWatts : 0.0;

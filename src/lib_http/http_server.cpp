@@ -138,6 +138,7 @@ static std::string BuildJson()
     char buf[512];
     snprintf(buf, sizeof(buf),
         "{\"cpu_load\":%.1f,\"cpu_temp\":%.1f,\"cpu_power\":%.1f,"
+         "\"cpu_freq_mhz\":%.1f,"
          "\"fan_rpm\":%d,\"tdp_watts\":%.1f,"
          "\"ram_load\":%.1f,\"ram_power\":%.1f,"
          "\"ram_used_bytes\":%llu,\"ram_total_bytes\":%llu,"
@@ -145,6 +146,7 @@ static std::string BuildJson()
         SafeDouble(cpu.loadPercent),
         SafeDouble(cpu.temperature),
         SafeDouble(cpu.powerWatts),
+        SafeDouble(cpu.freqMhz),
         cpu.fanRpm,
         SafeDouble(cpu.tdpWatts),
         SafeDouble(ram.loadPercent),

@@ -15,6 +15,7 @@ struct AppConfig
     std::string cpu_load_color   = "76B900";
     std::string cpu_temp_color   = "00bcd4";
     std::string cpu_power_color  = "ffc107";
+    std::string cpu_freq_color   = "e040fb";  // CPU effective frequency chart, MHz
     std::string cpu_name_color   = "00bcd4";  // CPU model name in header
     std::string ram_color        = "AEB4E1";
     std::string gpu_load_color   = "e91e63";

@@ -48,6 +48,44 @@ namespace
         return true;
     }
 
+    // Average of the per-core "cpu MHz" lines of /proc/cpuinfo, -1.0 when the
+    // file carries no such line (ARM does not publish one). This is the
+    // frequency the kernel believes the cores run at; measured live on real
+    // hardware it moves every second under load. Inside a WSL2 guest the
+    // hypervisor presents a constant value there and that is reported as-is.
+    double ReadCpuFrequencyMhz()
+    {
+        std::string content;
+        if (!ReadFileToString("/proc/cpuinfo", content))
+            return -1.0;
+
+        double sum = 0.0;
+        int    n   = 0;
+        size_t pos = 0;
+        while (pos < content.size())
+        {
+            const size_t nl  = content.find('\n', pos);
+            const size_t end = (nl == std::string::npos) ? content.size() : nl;
+            if (end > pos && content.compare(pos, 7, "cpu MHz") == 0)
+            {
+                const size_t colon = content.find(':', pos);
+                if (colon != std::string::npos && colon < end)
+                {
+                    const double v = strtod(content.c_str() + colon + 1, nullptr);
+                    if (v > 0.0)
+                    {
+                        sum += v;
+                        ++n;
+                    }
+                }
+            }
+            if (nl == std::string::npos)
+                break;
+            pos = nl + 1;
+        }
+        return n > 0 ? sum / static_cast<double>(n) : -1.0;
+    }
+
     // Read CPU temperature from thermal zones.
     // Returns temperature in Celsius, or -1.0 if unavailable.
     double ReadCpuTemperature()
@@ -410,6 +448,7 @@ void CpuMonitor::GetMetrics(CpuMetrics& out)
     strncpy(out.cpuName, m_metrics.cpuName, sizeof(out.cpuName) - 1);
     out.powerWatts    = m_metrics.powerWatts;
     out.tdpWatts      = m_metrics.tdpWatts;
+    out.freqMhz       = m_metrics.freqMhz;
 }
 
 // Read the RAPL energy counter and return package power in watts.
@@ -638,6 +677,9 @@ void CpuMonitor::Collect()
     // kernel driver owns the chip and sysfs reads cannot change anything.
     const int fanRpm = ReadHwmonFanRpm();
 
+    // Effective CPU frequency: the kernel's own per-core view, averaged.
+    const double freq = ReadCpuFrequencyMhz();
+
     // All writes to m_metrics must hold the mutex: GetMetrics() reads it from
     // the GUI thread (data race otherwise).
     {
@@ -647,6 +689,7 @@ void CpuMonitor::Collect()
             m_metrics.temperature = temp;
         if (fanRpm > 0)
             m_metrics.fanRpm = fanRpm;
+        m_metrics.freqMhz = freq;
     }
 
     if (probe)

@@ -33,6 +33,13 @@ struct CpuMetrics
 #endif
     double    powerWatts  = -1.0;  // Current CPU power draw in watts, -1.0 = N/A
     double    tdpWatts    = -1.0;  // CPU TDP (max power) in watts, -1.0 = N/A
+    // Current effective CPU frequency in MHz, -1.0 = N/A. Windows: the PDH
+    // counter "Processor Information\% Processor Performance" - the percentage
+    // of nominal the same source Task Manager's speed readout comes from -
+    // times the nominal clock from WMI; no kernel driver, no elevation.
+    // Linux: the average of the per-core "cpu MHz" lines of /proc/cpuinfo. A
+    // WSL2 guest presents a constant value there; it is reported as-is.
+    double    freqMhz     = -1.0;
 };
 
 // Collects overall CPU load, temperature and fan speed.
@@ -102,6 +109,13 @@ private:
 #ifdef PLATFORM_WINDOWS
     bool QueryOverallLoad(double& loadPercent);
     unsigned int ProbeWmiSensor(double& tempC, int& fanRpm);
+    // Nominal clock in MHz from WMI Win32_Processor.MaxClockSpeed, 0 when WMI
+    // does not answer. The anchor the performance percentage is multiplied by.
+    uint32_t QueryBaseClockMhz();
+    // Effective CPU frequency in MHz (see CpuMetrics::freqMhz), -1.0 when the
+    // performance counter or the nominal clock is unavailable. Called from the
+    // polling thread only.
+    double SampleFrequency();
     // Runs ProbeWmiSensor() and merges only the sensors that are still
     // missing into tempC/fanRpm, so a working MSR temperature is never
     // replaced by a WMI value. Stores what WMI supplied in m_wmiMask and
@@ -154,6 +168,16 @@ private:
     uint32_t    m_msrModel   = 0;
     uint32_t    m_msrStepping = 0;
     int8_t      m_msrTjmax   = 0;
+    // Effective frequency state: a private PDH query for the performance
+    // percentage counter - kept apart from the load query so a failure in one
+    // can never disable the other - and the nominal clock it is multiplied by.
+    PDH_HQUERY   m_pdhFreqQuery   = nullptr;
+    PDH_HCOUNTER m_pdhFreqCounter = nullptr;
+    bool         m_pdhFreqTried   = false;
+    uint32_t     m_freqBaseMhz    = 0;
+    bool         m_freqBaseTried  = false;
+    bool         m_freqLogged     = false;  // one log line when the path goes live
+    bool         m_freqFailLogged = false;  // one log line when it cannot be read
 #endif
     CpuMetrics m_metrics;
     // Shared probe control (used by both Windows WMI and Linux thermal probe).
