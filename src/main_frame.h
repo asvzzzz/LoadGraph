@@ -109,7 +109,7 @@ private:
     // ---- CPU power row (watts) ----
     GraphPanel* m_cpuPowerGraph = nullptr;
 
-    // ---- Total CPU + GPU power row (watts, bottom of the window) ----
+    // ---- Total CPU + GPU power row (watts, above the LLM section) ----
     GraphPanel* m_totalPowerGraph = nullptr;
 
     // ---- Uptime label ----

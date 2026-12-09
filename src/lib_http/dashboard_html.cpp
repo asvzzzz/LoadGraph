@@ -151,17 +151,19 @@ static const char* kHtmlPageBody1 = R"(<body>
 
 <div id="gpuSections"></div>
 
-<!-- Local LLM servers (tokens/s) - text card plus two chart strips, hidden
-     when empty -->
-<div class="section" id="llmSection"></div>
-
-<!-- Total Power - section hides as a whole when no reading is available -->
+<!-- Total Power - section hides as a whole when no reading is available.
+     It sits above the LLM section: the two views mirror each other, and the
+     LLM statistics are the last block of the page. -->
 <div class="section" id="totalPowerSection" style="display:none">
   <div class="full-row" id="totalPowerRow">
     <div class="val-row">Total Power <span class="val-val" id="totalPowerVal">N/A</span></div>
       <canvas id="totalPowerChart" class="chart"></canvas>
   </div>
 </div>
+
+<!-- Local LLM servers (tokens/s) - text card plus two chart strips, hidden
+     when empty -->
+<div class="section" id="llmSection"></div>
 
 </div>)";
 static const char* kHtmlPageBody2 = R"(

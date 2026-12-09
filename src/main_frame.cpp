@@ -350,8 +350,17 @@ void MainFrame::RealizeUI()
 	BuildCpuSection(contentS, m_content);
 	contentS->AddSpacer(5);
 	if (MetricsGpuAvailable()) BuildGpuSection(contentS, m_content);
-	if (MetricsLlmEnabled()) BuildLlmSection(contentS, m_content);
+	// Total Power sits above the LLM section: the power sum stays next to the
+	// hardware rows it is derived from, and the LLM statistics are the last
+	// thing in the window.  The 5 px gap between the two sections is added
+	// here (Total Power has no trailing spacer of its own), and only when the
+	// LLM section exists - otherwise the bottom gap would grow to 11 px.
 	BuildTotalPowerRow(contentS, m_content);
+	if (MetricsLlmEnabled())
+	{
+		contentS->AddSpacer(5);
+		BuildLlmSection(contentS, m_content);
+	}
 	contentS->AddSpacer(6);
 
 	m_content->SetSizer(contentS);
@@ -771,8 +780,9 @@ void MainFrame::BuildLlmSection(wxBoxSizer* container, wxWindow* parent)
 	m_viewToggles["llm"]     = m_llmTokGraph;
 	m_viewToggles["llm_gpu"] = m_llmGpuGraph;
 
-	// Gap after the section so its bottom border line is not covered.
-	container->AddSpacer(5);
+	// No trailing spacer: this section is the last one in the window now, so
+	// its bottom border line lives in the caller's 6 px bottom gap.  A spacer
+	// here would stack on top of that gap and make the bottom 11 px.
 }
 
 void MainFrame::BuildTotalPowerRow(wxBoxSizer* container, wxWindow* parent)
@@ -1590,7 +1600,8 @@ void MainFrame::RefreshSectionBoxes()
 
 	// Split the direct children of the content sizer into sections: items
 	// before the first "GPU ..." label form the CPU section, every GPU label
-	// starts its own section and the Total Power graph forms the last one.
+	// starts its own section, the Total Power graph its own, and the LLM title
+	// the last one (the LLM statistics sit at the very bottom of the window).
 	struct Section { wxString title; std::vector<wxSizerItem*> items; };
 	std::vector<Section> sections;
 	Section* cur = nullptr;
@@ -1698,17 +1709,19 @@ void MainFrame::OnContentPaint(wxPaintEvent&)
 	// the last RefreshSectionBoxes() call (paint runs after the size event).
 	RefreshSectionBoxes();
 
-	// Diagnostic: space between the Total Power graph bottom and the content
-	// bottom - must stay at the 6 px bottom gap at any window size.
+	// Diagnostic: space between the last section card bottom and the content
+	// bottom - must stay at the 6 px bottom gap at any window size.  Measured
+	// from the section boxes, not from one named graph: the last section is
+	// the LLM one now, and the boxes follow the layout whatever it is.
 #ifdef LOADGRAPH_DEBUG
-	if (m_totalPowerGraph)
+	if (!m_sectionBoxes.empty())
 	{
-		int x = 0, y = 0, w = 0, h = 0;
-		m_totalPowerGraph->GetPosition(&x, &y);
-		m_totalPowerGraph->GetSize(&w, &h);
+		int lastBottom = 0;
+		for (const SectionBox& sb : m_sectionBoxes)
+			lastBottom = std::max(lastBottom, sb.rect.y + sb.rect.height);
 		const wxSize cc = m_content->GetClientSize();
-		LOGI("Paint: content=%dx%d totalBottom=%d bottomGap=%d boxes=%d",
-		     cc.x, cc.y, y + h, cc.y - (y + h),
+		LOGI("Paint: content=%dx%d lastBottom=%d bottomGap=%d boxes=%d",
+		     cc.x, cc.y, lastBottom, cc.y - lastBottom,
 		     static_cast<int>(m_sectionBoxes.size()));
 	}
 #endif
