@@ -618,15 +618,21 @@ void MainFrame::BuildGpuSection(wxBoxSizer* container, wxWindow* parent)
 		// two numbers that say whether a card is working, waiting for the bus
 		// or capped. Created only for cards whose driver reports the clock,
 		// like Temp and Fan: a chart that can never receive a point would sit
-		// there reading "--" for the whole run. Auto-scaled instead of a fixed
-		// range: GpuData carries no max-clock field, and adding one would mean
-		// a new read in every vendor monitor on both platforms.
+		// there reading "--" for the whole run. The Y scale is fixed to the
+		// card's maximum clock when the driver reports one (NVIDIA via
+		// nvmlDeviceGetMaxClockInfo, Intel Linux via gt_max_freq_mhz), so an
+		// idle flatline sits near the bottom and a boost spike is read against
+		// the full range of the silicon - the same pattern as the fan chart
+		// using iMaxRPM. Where no maximum exists the chart auto-scales as
+		// before rather than inventing a range.
 		wxBoxSizer* rowFreq = new wxBoxSizer(wxHORIZONTAL);
 		if (gpu.gpuFreqMhz >= 0.0)
 		{
 			data.freqGraph = new GraphPanel(parent, "Freq", "MHz");
 			data.freqGraph->SetColor(HexColor(m_cfg.gpu_freq_color));
 			data.freqGraph->SetBgColor(HexColor(m_cfg.chart_bg_color));
+			if (gpu.gpuFreqMaxMhz > 0.0)
+				data.freqGraph->SetYRange(0.0, gpu.gpuFreqMaxMhz * 1.1);
 			rowFreq->Add(data.freqGraph, (gpu.vramFreqMhz >= 0.0) ? 1 : 2,
 			          wxEXPAND | wxLEFT | wxRIGHT, 5);
 			addPanel("gpu_freq", data.freqGraph);
@@ -636,6 +642,8 @@ void MainFrame::BuildGpuSection(wxBoxSizer* container, wxWindow* parent)
 			data.memFreqGraph = new GraphPanel(parent, "Mem Freq", "MHz");
 			data.memFreqGraph->SetColor(HexColor(m_cfg.gpu_memfreq_color));
 			data.memFreqGraph->SetBgColor(HexColor(m_cfg.chart_bg_color));
+			if (gpu.vramFreqMaxMhz > 0.0)
+				data.memFreqGraph->SetYRange(0.0, gpu.vramFreqMaxMhz * 1.1);
 			rowFreq->Add(data.memFreqGraph, (gpu.gpuFreqMhz >= 0.0) ? 1 : 2,
 			          wxEXPAND | wxLEFT | wxRIGHT, 5);
 			addPanel("gpu_memfreq", data.memFreqGraph);

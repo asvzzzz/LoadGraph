@@ -422,6 +422,7 @@ bool GpuMonitor::LoadNvml()
     RESOLVE(GetMemory, "nvmlDeviceGetMemoryInfo");
     RESOLVE(GetTemp,   "nvmlDeviceGetTemperature");
     RESOLVE(GetClock,  "nvmlDeviceGetClockInfo");
+    RESOLVE(GetMaxClock, "nvmlDeviceGetMaxClockInfo");
     RESOLVE(GetFan,    "nvmlDeviceGetFanSpeed");
     // Optional symbol: absent before NVML 12.4 (driver branch R550), then the
     // fan chart falls back to the percentage of the call above.
@@ -543,6 +544,20 @@ void GpuMonitor::CollectNvml(std::vector<GpuMetrics>& out)
             mhz = 0;
             if (m_fnGetClock(hDevice, NVML_CLOCK_MEM, &mhz) == NVML_SUCCESS)
                 meta.vramFreqMhz = static_cast<double>(mhz);
+        }
+
+        // Maximum clocks for the fixed Freq / Mem Freq chart scale; same call
+        // family as the current clocks, optional like every symbol here.
+        if (m_fnGetMaxClock)
+        {
+            unsigned int mhz = 0;
+            if (m_fnGetMaxClock(hDevice, NVML_CLOCK_GRAPHICS, &mhz) == NVML_SUCCESS &&
+                mhz > 0)
+                meta.gpuFreqMaxMhz = static_cast<double>(mhz);
+            mhz = 0;
+            if (m_fnGetMaxClock(hDevice, NVML_CLOCK_MEM, &mhz) == NVML_SUCCESS &&
+                mhz > 0)
+                meta.vramFreqMaxMhz = static_cast<double>(mhz);
         }
 
         // Fan speed: RPM first (nvmlDeviceGetFanSpeedRPM, NVML 12.4+), the

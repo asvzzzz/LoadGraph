@@ -98,6 +98,11 @@ struct GpuData {
     // the card spends that time waiting, not computing.
     double      gpuFreqMhz      = -1.0;
     double      vramFreqMhz     = -1.0;
+    // Maximum core / VRAM clock in MHz the driver reports, -1 when unknown.
+    // The Freq / Mem Freq charts scale to it when present, so an idle flatline
+    // sits near the bottom instead of defining the whole axis.
+    double      gpuFreqMaxMhz   = -1.0;
+    double      vramFreqMaxMhz  = -1.0;
     // CUDA device index (LM Studio / llama.cpp numbering), -1 when unknown
     // or the card is not a CUDA device.
     int         cudaIndex       = -1;

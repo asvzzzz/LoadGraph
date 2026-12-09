@@ -473,6 +473,8 @@ void GpuMonitor::CollectNvApi(std::vector<GpuMetrics>& out)
 
         // Clock frequencies (V2 layout). bIsPresent is a bit-field, frequency
         // is the 31-bit kHz value right in it. unit = 0 requests current clocks.
+        // The NVAPI path has no verified max-clock call, so gpuFreqMaxMhz /
+        // vramFreqMaxMhz stay -1 here and the Freq charts auto-scale.
         if (m_fnGetAllClockFrequencies)
         {
             NvClockFrequencies clocks{};
@@ -574,6 +576,22 @@ void GpuMonitor::CollectNvml(std::vector<GpuMetrics>& out)
                 meta.vramFreqMhz = static_cast<double>(mhz);
         }
 
+        // Maximum clocks for the fixed Freq / Mem Freq chart scale. The symbol
+        // has the same signature as the current-clock call and exists since the
+        // first NVML versions, but stays optional like every other entry here.
+        if (m_fnNvmlGetMaxClock)
+        {
+            unsigned int mhz = 0;
+            if (m_fnNvmlGetMaxClock(hDevice, NVML_CLOCK_GRAPHICS, &mhz) == NVML_SUCCESS &&
+                mhz > 0)
+                meta.gpuFreqMaxMhz = static_cast<double>(mhz);
+
+            mhz = 0;
+            if (m_fnNvmlGetMaxClock(hDevice, NVML_CLOCK_MEM, &mhz) == NVML_SUCCESS &&
+                mhz > 0)
+                meta.vramFreqMaxMhz = static_cast<double>(mhz);
+        }
+
         // Fan speed. The UI prefers RPM, which comes from
         // nvmlDeviceGetFanSpeedRPM (NVML 12.4 / driver R550 and newer); the
         // percent value of the older call stays as the fallback for drivers
@@ -650,6 +668,7 @@ bool GpuMonitor::LoadNvml()
     m_fnNvmlGetMemory = reinterpret_cast<FnNvmlDeviceGetMemoryInfo>(GetProcAddress(m_hNvml, "nvmlDeviceGetMemoryInfo"));
     m_fnNvmlGetTemp  = reinterpret_cast<FnNvmlDeviceGetTemperature>(GetProcAddress(m_hNvml, "nvmlDeviceGetTemperature"));
     m_fnNvmlGetClock = reinterpret_cast<FnNvmlDeviceGetClockInfo>(GetProcAddress(m_hNvml, "nvmlDeviceGetClockInfo"));
+    m_fnNvmlGetMaxClock = reinterpret_cast<FnNvmlDeviceGetMaxClockInfo>(GetProcAddress(m_hNvml, "nvmlDeviceGetMaxClockInfo"));
     m_fnNvmlGetFan   = reinterpret_cast<FnNvmlDeviceGetFanSpeed>(GetProcAddress(m_hNvml, "nvmlDeviceGetFanSpeed"));
     // Optional: absent before NVML 12.4, the RPM chart then falls back to percent.
     m_fnNvmlGetFanRpm = reinterpret_cast<FnNvmlDeviceGetFanSpeedRPM>(GetProcAddress(m_hNvml, "nvmlDeviceGetFanSpeedRPM"));

@@ -2201,6 +2201,14 @@ void IntelMonitor::CollectSysfs(std::vector<GpuMetrics>& out)
         if (ReadSysfsLL(c.cardPath + "/gt_cur_freq_mhz", mhz) && mhz > 0)
             gm.gpuFreqMhz = static_cast<double>(mhz);
 
+        // Maximum core clock for the fixed Freq chart scale; the DRM card node
+        // publishes it next to the current one. VRAM has no maximum source on
+        // this path (an iGPU has no dedicated memory at all), so vramFreqMaxMhz
+        // stays -1 and the Mem Freq chart auto-scales.
+        long long maxMhz = 0;
+        if (ReadSysfsLL(c.cardPath + "/gt_max_freq_mhz", maxMhz) && maxMhz > 0)
+            gm.gpuFreqMaxMhz = static_cast<double>(maxMhz);
+
         // VRAM total and usage from the driver query ioctl, see QueryVram.
         QueryVram(c, gm);
 

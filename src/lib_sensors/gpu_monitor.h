@@ -24,6 +24,16 @@ struct GpuMetrics
     // "unknown" - so an unmeasured card never looks like an idle one.
     double      loadPercent     = -1.0;
     double      gpuFreqMhz      = 0.0;   // Current GPU core frequency in MHz
+    // Maximum core / VRAM clock in MHz the driver reports for this card; the
+    // Freq and Mem Freq charts take their fixed Y scale from it when known, so
+    // an idle flatline sits near the bottom and a boost spike is read against
+    // the full range of the silicon. NVIDIA: nvmlDeviceGetMaxClockInfo, present
+    // since the first NVML versions. Intel on Linux: the DRM gt_max_freq_mhz
+    // attribute (core only). ADL's ADLOD6CurrentStatus carries no max-clock
+    // field and neither the NVAPI nor the IGCL path has a verified source, so
+    // those stay -1 and the charts remain auto-scaled there.
+    double      gpuFreqMaxMhz   = -1.0;
+    double      vramFreqMaxMhz  = -1.0;
     uint64_t    vramTotalBytes  = 0;     // Total VRAM
     uint64_t    vramUsedBytes   = 0;     // Used VRAM
     double      vramLoadPercent = 0.0;   // VRAM usage percentage
@@ -81,6 +91,9 @@ private:
     using FnNvmlDeviceGetMemoryInfo     = int (__cdecl*)(void*, void*);
     using FnNvmlDeviceGetTemperature    = int (__cdecl*)(void*, unsigned int, unsigned int*);
     using FnNvmlDeviceGetClockInfo      = int (__cdecl*)(void*, unsigned int, unsigned int*);
+    // nvmlDeviceGetMaxClockInfo: same signature as the call above, the maximum
+    // clock of the given domain. Drives the fixed Freq chart scale.
+    using FnNvmlDeviceGetMaxClockInfo   = int (__cdecl*)(void*, unsigned int, unsigned int*);
     using FnNvmlDeviceGetFanSpeed       = int (__cdecl*)(void*, unsigned int*);
     // nvmlDeviceGetFanSpeedRPM, added in NVML 12.4 (driver branch R550 and
     // newer): the argument is nvmlFanSpeedInfo_v1 (fan index in, RPM out).
@@ -114,6 +127,7 @@ private:
     FnNvmlDeviceGetMemoryInfo          m_fnNvmlGetMemory     = nullptr;
     FnNvmlDeviceGetTemperature         m_fnNvmlGetTemp       = nullptr;
     FnNvmlDeviceGetClockInfo           m_fnNvmlGetClock      = nullptr;
+    FnNvmlDeviceGetMaxClockInfo        m_fnNvmlGetMaxClock   = nullptr;
     FnNvmlDeviceGetFanSpeed            m_fnNvmlGetFan        = nullptr;
     FnNvmlDeviceGetFanSpeedRPM         m_fnNvmlGetFanRpm     = nullptr;
     FnNvmlDeviceGetPowerUsage          m_fnNvmlGetPower      = nullptr;
@@ -155,6 +169,8 @@ private:
     using FnGetMemory       = int (*)(void*, void*);
     using FnGetTemp         = int (*)(void*, unsigned int, unsigned int*);
     using FnGetClock        = int (*)(void*, unsigned int, unsigned int*);
+    // nvmlDeviceGetMaxClockInfo, same signature; the fixed Freq chart scale.
+    using FnGetMaxClock     = int (*)(void*, unsigned int, unsigned int*);
     using FnGetFan          = int (*)(void*, unsigned int*);
     // nvmlDeviceGetFanSpeedRPM (NVML 12.4+, optional symbol), see the Windows
     // declaration: the argument is nvmlFanSpeedInfo_v1.
@@ -172,6 +188,7 @@ private:
     FnGetMemory  m_fnGetMemory     = nullptr;
     FnGetTemp    m_fnGetTemp       = nullptr;
     FnGetClock   m_fnGetClock      = nullptr;
+    FnGetMaxClock m_fnGetMaxClock  = nullptr;
     FnGetFan     m_fnGetFan        = nullptr;
     FnGetFanRpm  m_fnGetFanRpm     = nullptr;
     FnGetPower   m_fnGetPower      = nullptr;

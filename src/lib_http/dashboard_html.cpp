@@ -558,21 +558,27 @@ static const char* kHtmlPageBody3 = R"(
     } else { fvEl.textContent = 'N/A'; }
 
     // Row 2b: Freq | Mem Freq - core and VRAM clock in MHz, the row between
-    // VRAM|Fan and Power, mirroring the GUI. Auto-scaled charts (the fourth
-    // argument): the metrics API carries no max-clock field, so the scale
-    // follows the data instead of a range that would clip a faster card.
+    // VRAM|Fan and Power, mirroring the GUI. Fixed scale from the card's
+    // maximum clock when the driver reports one (gpu_freq_max_mhz /
+    // vram_freq_max_mhz), so an idle flatline sits near the bottom instead of
+    // defining the whole axis; without a maximum the chart auto-scales (the
+    // fourth argument) rather than inventing a range.
     if (g.gpu_freq_mhz >= 0 || g.vram_freq_mhz >= 0) {
       addSideBySide('Freq','gpu'+i+'FreqVal','gpu'+i+'FreqChart',
                     'Mem Freq','gpu'+i+'MemFreqVal','gpu'+i+'MemFreqChart');
       if (g.gpu_freq_mhz >= 0) {
         var frKey = 'gpu'+i+'FreqChart';
-        if (!gpuCharts[frKey]) gpuCharts[frKey] = makeChart(frKey, C.gpuFreq, 0, true);
+        if (!gpuCharts[frKey]) gpuCharts[frKey] = g.gpu_freq_max_mhz > 0
+          ? makeChart(frKey, C.gpuFreq, Math.ceil(g.gpu_freq_max_mhz * 1.1))
+          : makeChart(frKey, C.gpuFreq, 0, true);
         document.getElementById('gpu'+i+'FreqVal').textContent = g.gpu_freq_mhz.toFixed(0)+' MHz';
         gpuCharts[frKey].push(g.gpu_freq_mhz);
       } else { document.getElementById('gpu'+i+'FreqVal').textContent = 'N/A'; }
       if (g.vram_freq_mhz >= 0) {
         var mrKey = 'gpu'+i+'MemFreqChart';
-        if (!gpuCharts[mrKey]) gpuCharts[mrKey] = makeChart(mrKey, C.gpuMemFreq, 0, true);
+        if (!gpuCharts[mrKey]) gpuCharts[mrKey] = g.vram_freq_max_mhz > 0
+          ? makeChart(mrKey, C.gpuMemFreq, Math.ceil(g.vram_freq_max_mhz * 1.1))
+          : makeChart(mrKey, C.gpuMemFreq, 0, true);
         document.getElementById('gpu'+i+'MemFreqVal').textContent = g.vram_freq_mhz.toFixed(0)+' MHz';
         gpuCharts[mrKey].push(g.vram_freq_mhz);
       } else { document.getElementById('gpu'+i+'MemFreqVal').textContent = 'N/A'; }

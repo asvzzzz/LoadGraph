@@ -136,6 +136,8 @@ std::vector<GpuData> MetricsGetGpus()
         // of every reader having to know the difference between 0 and "none".
         d.gpuFreqMhz   = (m.gpuFreqMhz   > 0.0) ? m.gpuFreqMhz   : -1.0;
         d.vramFreqMhz  = (m.vramFreqMhz > 0.0) ? m.vramFreqMhz  : -1.0;
+        d.gpuFreqMaxMhz   = (m.gpuFreqMaxMhz   > 0.0) ? m.gpuFreqMaxMhz   : -1.0;
+        d.vramFreqMaxMhz  = (m.vramFreqMaxMhz > 0.0) ? m.vramFreqMaxMhz  : -1.0;
         d.cudaIndex      = m.cudaIndex;
         out.push_back(d);
     }
