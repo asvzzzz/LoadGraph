@@ -790,7 +790,16 @@ void AmdMonitor::CollectViaAdl(std::vector<GpuMetrics>& out, bool diag)
         if (m_fnOD6Status)
         {
             ADLOD6CurrentStatus status{};
-            if (m_fnOD6Status(m_adlContext, t.index, &status) == ADL_OK)
+            // The return code and the raw fields are logged once per adapter:
+            // they separate "the driver refused" (rc != 0) from "the driver
+            // answered and our field mapping reads the answer wrong" (rc == 0
+            // with implausible raw values), which the symptom alone cannot.
+            const int rcStatus = m_fnOD6Status(m_adlContext, t.index, &status);
+            if (diag)
+                LOGI("AMD: OD6_CurrentStatus idx=%d rc=%d raw eng=%d mem=%d act=%d",
+                     t.index, rcStatus, status.iEngineClock, status.iMemoryClock,
+                     status.iActivityPercent);
+            if (rcStatus == ADL_OK)
             {
                 haveActivity = true;
                 if (status.iActivityPercent >= 0 && status.iActivityPercent <= 100)
@@ -805,7 +814,11 @@ void AmdMonitor::CollectViaAdl(std::vector<GpuMetrics>& out, bool diag)
         {
             ADLPMActivity activity{};
             activity.iSize = sizeof(ADLPMActivity);
-            if (m_fnOD5Activity(m_adlContext, t.index, &activity) == ADL_OK)
+            const int rcAct = m_fnOD5Activity(m_adlContext, t.index, &activity);
+            if (diag)
+                LOGI("AMD: OD5_CurrentActivity idx=%d rc=%d raw act=%d",
+                     t.index, rcAct, activity.iActivityPercent);
+            if (rcAct == ADL_OK)
             {
                 // ADLPMActivity clock units are not documented in the SDK,
                 // so only the load percentage is taken.
@@ -820,7 +833,10 @@ void AmdMonitor::CollectViaAdl(std::vector<GpuMetrics>& out, bool diag)
         if (m_fnOD6Temp)
         {
             int raw = 0;
-            if (m_fnOD6Temp(m_adlContext, t.index, &raw) == ADL_OK)
+            const int rcTemp = m_fnOD6Temp(m_adlContext, t.index, &raw);
+            if (diag)
+                LOGI("AMD: OD6_Temperature idx=%d rc=%d raw=%d", t.index, rcTemp, raw);
+            if (rcTemp == ADL_OK)
                 tempC = NormalizeAdlTemperature(raw);
         }
         if (tempC < 0.0 && m_fnOD5Temp)
@@ -829,7 +845,11 @@ void AmdMonitor::CollectViaAdl(std::vector<GpuMetrics>& out, bool diag)
             {
                 ADLTemperature tr{};
                 tr.iSize = sizeof(ADLTemperature);
-                if (m_fnOD5Temp(m_adlContext, t.index, c, &tr) == ADL_OK)
+                const int rcTemp5 = m_fnOD5Temp(m_adlContext, t.index, c, &tr);
+                if (diag && c == 0)
+                    LOGI("AMD: OD5_Temperature idx=%d c=%d rc=%d raw=%d",
+                         t.index, c, rcTemp5, tr.iTemperature);
+                if (rcTemp5 == ADL_OK)
                     tempC = NormalizeAdlTemperature(tr.iTemperature);
             }
         }
@@ -841,7 +861,12 @@ void AmdMonitor::CollectViaAdl(std::vector<GpuMetrics>& out, bool diag)
         if (m_fnOD6Fan)
         {
             ADLOD6FanSpeedInfo fan{};
-            if (m_fnOD6Fan(m_adlContext, t.index, &fan) == ADL_OK)
+            const int rcFan = m_fnOD6Fan(m_adlContext, t.index, &fan);
+            if (diag)
+                LOGI("AMD: OD6_FanSpeed idx=%d rc=%d raw type=%d pct=%d rpm=%d",
+                     t.index, rcFan, fan.iSpeedType, fan.iFanSpeedPercent,
+                     fan.iFanSpeedRPM);
+            if (rcFan == ADL_OK)
             {
                 if ((fan.iSpeedType & ADL_OD6_FANSPEED_TYPE_PERCENT) &&
                     fan.iFanSpeedPercent >= 0 && fan.iFanSpeedPercent <= 100)
@@ -863,7 +888,11 @@ void AmdMonitor::CollectViaAdl(std::vector<GpuMetrics>& out, bool diag)
             {
                 ADLFanSpeedInfo info{};
                 info.iSize = sizeof(ADLFanSpeedInfo);
-                if (m_fnOD5FanInfo(m_adlContext, t.index, c, &info) != ADL_OK)
+                const int rcInfo = m_fnOD5FanInfo(m_adlContext, t.index, c, &info);
+                if (diag && c == 0)
+                    LOGI("AMD: OD5_FanSpeedInfo idx=%d c=%d rc=%d flags=%d maxRpm=%d",
+                         t.index, c, rcInfo, info.iFlags, info.iMaxRPM);
+                if (rcInfo != ADL_OK)
                     continue;
 
                 if (info.iFlags & ADL_DL_FANCTRL_SUPPORTS_PERCENT_READ)
@@ -905,7 +934,10 @@ void AmdMonitor::CollectViaAdl(std::vector<GpuMetrics>& out, bool diag)
         if (m_fnOD6Power)
         {
             int rawPower = 0;
-            if (m_fnOD6Power(m_adlContext, t.index, 0, &rawPower) == ADL_OK)
+            const int rcPow = m_fnOD6Power(m_adlContext, t.index, 0, &rawPower);
+            if (diag)
+                LOGI("AMD: OD6_CurrentPower idx=%d rc=%d raw=%d", t.index, rcPow, rawPower);
+            if (rcPow == ADL_OK)
             {
                 double watts = static_cast<double>(rawPower) / 256.0;
                 if (watts >= 0.0 && watts < 1200.0)
@@ -919,7 +951,11 @@ void AmdMonitor::CollectViaAdl(std::vector<GpuMetrics>& out, bool diag)
         if (m_fnMemInfo2)
         {
             ADLMemoryInfo2 mem{};
-            if (m_fnMemInfo2(m_adlContext, t.index, &mem) == ADL_OK &&
+            const int rcMem = m_fnMemInfo2(m_adlContext, t.index, &mem);
+            if (diag)
+                LOGI("AMD: MemoryInfo2 idx=%d rc=%d size=%lld",
+                     t.index, rcMem, static_cast<long long>(mem.iMemorySize));
+            if (rcMem == ADL_OK &&
                 mem.iMemorySize > 0 && mem.iMemorySize < (1LL << 40))
             {
                 adlTotal = static_cast<uint64_t>(mem.iMemorySize);
