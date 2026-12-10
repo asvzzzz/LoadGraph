@@ -493,6 +493,10 @@ bool AmdMonitor::InitAdl()
         GetProcAddress(m_hAdl, "ADL2_Overdrive6_CurrentPower_Get"));
     m_fnMemInfo2    = reinterpret_cast<FnMemInfo2Get>(
         GetProcAddress(m_hAdl, "ADL2_Adapter_MemoryInfo2_Get"));
+    // Optional: absent in atiadlxx.dll revisions older than the counter; the
+    // DXGI query stays the primary usage source either way.
+    m_fnDedVramUsage = reinterpret_cast<FnDedVramUsageGet>(
+        GetProcAddress(m_hAdl, "ADL2_Adapter_DedicatedVRAMUsage_Get"));
 
     if (!m_fnCreate || !m_fnDestroy || !m_fnNumAdapters || !m_fnAdapterInfo)
     {
@@ -590,6 +594,7 @@ void AmdMonitor::FreeAdl(bool unloadDriver)
     m_fnOD5Fan       = nullptr;
     m_fnOD6Power     = nullptr;
     m_fnMemInfo2     = nullptr;
+    m_fnDedVramUsage = nullptr;
     m_available      = false;
 }
 
@@ -972,6 +977,25 @@ void AmdMonitor::CollectViaAdl(std::vector<GpuMetrics>& out, bool diag)
         }
         gm.vramTotalBytes = vramTotal;
         gm.vramUsedBytes  = vramUsed;
+        // ADL's dedicated VRAM usage counter (MB): in sessions without a local
+        // graphics context (RDP) the DXGI query answers zero, the driver
+        // counter does not.  A positive DXGI reading always wins; a zero or
+        // failed one is replaced here when the counter gives a sane value.
+        if (m_fnDedVramUsage && vramUsed == 0 && vramTotal > 0)
+        {
+            int usageMb = -1;
+            const int rcVram = m_fnDedVramUsage(m_adlContext, t.index, &usageMb);
+            if (diag)
+                LOGI("AMD: DedicatedVRAMUsage idx=%d rc=%d mb=%d",
+                     t.index, rcVram, usageMb);
+            if (rcVram == ADL_OK && usageMb >= 0)
+            {
+                const uint64_t bytes =
+                    static_cast<uint64_t>(usageMb) * 1024ULL * 1024ULL;
+                if (bytes <= vramTotal)
+                    gm.vramUsedBytes = bytes;
+            }
+        }
         if (gm.vramTotalBytes > 0 && gm.vramUsedBytes <= gm.vramTotalBytes)
         {
             gm.vramLoadPercent = static_cast<double>(gm.vramUsedBytes) /

@@ -57,6 +57,11 @@ private:
     using FnOD5FanGet      = int (*)(void* pContext, int iAdapterIndex, int iThermalControllerIndex, void* lpFanSpeedValue);
     using FnOD6PowerGet    = int (*)(void* pContext, int iAdapterIndex, int iPowerType, int* lpCurrentValue);
     using FnMemInfo2Get    = int (*)(void* pContext, int iAdapterIndex, void* lpMemoryInfo2);
+    // ADL's own dedicated VRAM usage counter, in MB (ADL SDK, newer revisions;
+    // optional - absent in old atiadlxx.dll).  The DXGI video-memory query
+    // answers zero in sessions without a local graphics context (RDP), this
+    // counter keeps reporting.
+    using FnDedVramUsageGet = int (*)(void* pContext, int iAdapterIndex, int* lpVRAMUsageInMB);
 
     /// Hardware AMD adapter enumerated by DXGI (no ADL).
     struct DxgiAmdInfo
@@ -132,6 +137,7 @@ private:
     FnOD5FanGet      m_fnOD5Fan       = nullptr;
     FnOD6PowerGet    m_fnOD6Power     = nullptr;
     FnMemInfo2Get    m_fnMemInfo2     = nullptr;
+    FnDedVramUsageGet m_fnDedVramUsage = nullptr;
 
     /// Fan maximum (RPM) per ADL adapter index, -1 = no such number. Written
     /// and read only by the poll thread (GpuMonitor::Collect), no mutex needed.
