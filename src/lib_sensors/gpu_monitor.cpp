@@ -26,10 +26,13 @@ static const unsigned int NVAPI_UNLOAD_ID                    = 0xD22BDD7E;
 // NVAPI struct definitions (minimal, for dynamic loading).
 // Sizes and layouts taken from nvapi.h (R550+). Passing wrong sizes causes
 // INVALID_ARGUMENT or stack corruption.
-// NVAPI standard: version in high 16 bits, size in low 16 bits.
-// (nvapi.h convention differs from what I wrote earlier - sorry.)
+// NVAPI standard: version in the HIGH 16 bits is the structure SIZE and the
+// LOW 16 bits are the version number (nvapi.h: MAKE_NVAPI_VERSION(type, ver)
+// = sizeof(type) << 16 | ver).  The driver compares the whole field against
+// its own, so a reversed encoding is rejected with
+// NVAPI_INCOMPATIBLE_STRUCT_VERSION and the call silently fails.
 #define MAKE_NVAPI_VERSION(sz, ver) \
-    ((static_cast<unsigned int>(sz)) | (static_cast<unsigned int>(ver) << 16))
+    ((static_cast<unsigned int>(sz) << 16) | (static_cast<unsigned int>(ver)))
 
 // Match nvapi.h: #pragma pack(push,8). All fields here are NvU32 / int, so
 // default alignment already matches pack(1) for these structs - but we must
@@ -50,15 +53,17 @@ struct NvMemoryInfo
     unsigned int sharedSystemMemory;               // offset 0x10
 };
 
-// NV_GPU_DYNAMIC_PSTATES_INFO_EX_V1 - sizeof = 40 bytes, VER = 1.
+// NV_GPU_DYNAMIC_PSTATES_INFO_EX - sizeof = 72 bytes, VER = 1
+// (nvapi.h: version + flags + 8 entries of { bIsPresent:1, reserved:31,
+// percentage(u32) } - the percentage is a full 32-bit field, not a byte).
 struct NvDynamicPstatesInfoEx
 {
     unsigned int version;
     unsigned int flags;
     struct {
-        unsigned char  bIsPresent;
-        unsigned char  percentage;
-        unsigned short reserved;
+        unsigned int bIsPresent : 1;
+        unsigned int reserved   : 31;
+        unsigned int percentage;                   // percent busy in the last second
     } utilization[8];
 };
 
@@ -78,26 +83,27 @@ struct NvThermalSettings
     } sensor[3];
 };
 
-// NV_GPU_CLOCK_FREQUENCIES_V2 - sizeof = 140 bytes, VER = 2. NvAPI_GPU_GetAllClockFrequencies
-// (0xDCB616C3) only accepts V2: version + unit + reserved + clock[32], where each
-// entry carries the frequency itself (kHz) in a 31-bit bit-field (V1 did not).
-// A wrong size or version is rejected with NVAPI_INCOMPATIBLE_VERSION.
+// NV_GPU_CLOCK_FREQUENCIES_V2 - sizeof = 264 bytes, VER = 2 (nvapi.h).
+// version + one word { ClockType:4 (0 = current freq), reserved:20,
+// reserved1:8 } + 32 domains of { bIsPresent:1, reserved:31, frequency(u32,
+// kHz) }.  A packed one-word-per-domain entry is NOT the SDK layout: the
+// frequency is a separate 32-bit field, which makes every domain 8 bytes.
 struct NvClockFrequencies
 {
     unsigned int version;
-    unsigned int unit;                       // NV_GPU_CLOCK_FREQUENCIES_UNIT: 0 = current
-    unsigned int reserved;
+    unsigned int clockTypeAndReserved;             // ClockType:4 = 0 (current), rest 0
     struct {
         unsigned int bIsPresent : 1;
-        unsigned int frequency  : 31;        // kHz
-    } clock[NVAPI_MAX_GPU_PUBLIC_CLOCKS];
+        unsigned int reserved   : 31;
+        unsigned int frequency;                    // kHz
+    } domain[NVAPI_MAX_GPU_PUBLIC_CLOCKS];
 };
 
 // Verify struct sizes match nvapi.h R550+ to prevent silent regressions.
 static_assert(sizeof(NvMemoryInfo)              == 20,  "NvMemoryInfo V1 size");
-static_assert(sizeof(NvDynamicPstatesInfoEx)    == 40,  "NvDynamicPstatesInfoEx size");
+static_assert(sizeof(NvDynamicPstatesInfoEx)    == 72,  "NvDynamicPstatesInfoEx size");
 static_assert(sizeof(NvThermalSettings)         == 68,  "NvThermalSettings size");
-static_assert(sizeof(NvClockFrequencies)        == 140, "NvClockFrequencies V2 size");
+static_assert(sizeof(NvClockFrequencies)        == 264, "NvClockFrequencies V2 size");
 
 #pragma pack(pop)
 
@@ -403,18 +409,18 @@ void GpuMonitor::CollectNvApi(std::vector<GpuMetrics>& out)
         else
             meta.name = "GPU " + std::to_string(i);
 
-        // GPU load via dynamic pstates. Bit 7 of percentage is the NVAPI "value
-        // not available" flag: treat such a sample as no data instead of
-        // reporting a 128..255 percent load.
+        // GPU load via dynamic pstates. The percentage is a plain 32-bit field
+        // (percent of the last second); values above 100 would mean a driver
+        // glitch, so they are dropped instead of published.
         if (m_fnGetDynamicPstatesInfoEx)
         {
             NvDynamicPstatesInfoEx pstates{};
             pstates.version = MAKE_NVAPI_VERSION(sizeof(pstates), 1);
             if (m_fnGetDynamicPstatesInfoEx(hGpus[i], &pstates) == NVAPI_OK &&
                 pstates.utilization[0].bIsPresent &&
-                (pstates.utilization[0].percentage & 0x80u) == 0)
-                meta.loadPercent = static_cast<double>(
-                    pstates.utilization[0].percentage & 0x7Fu);
+                pstates.utilization[0].percentage <= 100u)
+                meta.loadPercent =
+                    static_cast<double>(pstates.utilization[0].percentage);
         }
 
         // Memory info. NV_DISPLAY_DRIVER_MEMORY_INFO_V1 (20 bytes, VER=1).
@@ -479,18 +485,20 @@ void GpuMonitor::CollectNvApi(std::vector<GpuMetrics>& out)
         {
             NvClockFrequencies clocks{};
             clocks.version = MAKE_NVAPI_VERSION(sizeof(clocks), 2);
-            clocks.unit    = 0;   // NV_GPU_CLOCK_FREQUENCY_UNIT_CURRENT
+            clocks.clockTypeAndReserved = 0;  // ClockType 0 = current frequency
             int rcClk = m_fnGetAllClockFrequencies(hGpus[i], &clocks);
             if (diag)
                 LOGI("NvAPI_GPU_GetAllClockFrequencies gpu%u rc=%d", i, rcClk);
             if (rcClk == NVAPI_OK)
             {
-                if (clocks.clock[NVAPI_CLOCK_DOMAIN_GPU].bIsPresent)
+                if (clocks.domain[NVAPI_CLOCK_DOMAIN_GPU].bIsPresent &&
+                    clocks.domain[NVAPI_CLOCK_DOMAIN_GPU].frequency > 0u)
                     meta.gpuFreqMhz =
-                        clocks.clock[NVAPI_CLOCK_DOMAIN_GPU].frequency / 1000.0;
-                if (clocks.clock[NVAPI_CLOCK_DOMAIN_MEM].bIsPresent)
+                        clocks.domain[NVAPI_CLOCK_DOMAIN_GPU].frequency / 1000.0;
+                if (clocks.domain[NVAPI_CLOCK_DOMAIN_MEM].bIsPresent &&
+                    clocks.domain[NVAPI_CLOCK_DOMAIN_MEM].frequency > 0u)
                     meta.vramFreqMhz =
-                        clocks.clock[NVAPI_CLOCK_DOMAIN_MEM].frequency / 1000.0;
+                        clocks.domain[NVAPI_CLOCK_DOMAIN_MEM].frequency / 1000.0;
             }
         }
 
