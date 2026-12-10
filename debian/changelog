@@ -1,3 +1,32 @@
+loadgraph (1.0.4-1) noble; urgency=medium
+
+  * Web dashboard: a View menu that hides individual charts, the web twin
+    of the GUI menu.  The state lives in localStorage per browser and never
+    travels to loadgraph.cfg; every tagged element is gated by the menu and
+    by data availability, and the equal-height solver re-solves on every
+    change so the page never scrolls.
+  * Web dashboard: hiding a chart no longer leaves an empty band.  Row
+    containers (.chart-row, the LLM strip pair and its label row) carry no
+    view key of their own - only their children do - so a row whose every
+    chart was hidden stayed visible, kept the height the solver gave it and
+    rendered as an empty band.  applyView() now collapses such containers
+    and the freed height goes to the surviving rows.
+  * Layout: the LLM statistics card sits at the very bottom, under Total
+    Power, on the GUI window and on the dashboard, and the dead band that
+    used to grow under it is gone.
+  * Shutdown: every collector join is bounded (2 s).  A collector thread
+    stuck inside a driver call is reported in the log and leaked instead of
+    deleted - freeing the object under a running thread is use-after-free.
+    The LLM port sweep aborts between probes on shutdown instead of running
+    its tens of seconds out, and the AMD exit path no longer calls
+    ADL2_Main_Control_Destroy or unloads atiadlxx.dll: the OS reclaims them
+    with the process.  OnClose() logs every step, so a future hang is
+    readable in loadgraph.log instead of invisible.
+  * Version metadata moved to 1.0.4: VERSION, the CMake project version and
+    the two man pages.
+
+ -- Sergey Andyk <asvzzz@narod.ru>  Thu, 10 Dec 2026 13:40:00 +0700
+
 loadgraph (1.0.3-1) noble; urgency=medium
 
   * CPU section: a full-width Freq (MHz) chart now sits between the RAM|Fan
