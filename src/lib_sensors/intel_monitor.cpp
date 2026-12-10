@@ -2196,7 +2196,7 @@ void IntelMonitor::CollectSysfs(std::vector<GpuMetrics>& out)
         }
 
         // Frequency: the DRM driver reports the current GPU clock per card.
-        // Absence (older kernels, other driver) simply keeps the value 0.
+        // Absence (older kernels, other driver) keeps the -1 N/A default.
         long long mhz = 0;
         if (ReadSysfsLL(c.cardPath + "/gt_cur_freq_mhz", mhz) && mhz > 0)
             gm.gpuFreqMhz = static_cast<double>(mhz);
