@@ -5,6 +5,7 @@
 #include "storage_monitor.h"
 #include "llm_monitor.h"
 #include "app_config.h"
+#include "logger.h"
 #include <chrono>
 #include <thread>
 #include <cstring>
@@ -71,11 +72,49 @@ void MetricsShutdown()
     // be stopped when this runs - the raw pointers below are not synchronized
     // with concurrent readers. GUI: OnClose stops HTTP first; TTY and the
     // OnInit-failure path in main.cpp obey the same order.
-    if (s_cpu)   { s_cpu->Stop();   delete s_cpu;   s_cpu = nullptr; }
-    if (s_ram)   { s_ram->Stop();   delete s_ram;   s_ram = nullptr; }
-    if (s_gpu)   { s_gpu->Stop();   delete s_gpu;   s_gpu = nullptr; }
-    if (s_storage) { s_storage->Stop(); delete s_storage; s_storage = nullptr; }
-    if (s_llm)     { s_llm->Stop();     delete s_llm;     s_llm = nullptr; }
+    //
+    // Stop() is bounded: a collector thread stuck inside a blocking driver or
+    // WMI call (ADL on a hung GPU driver, SMART/COM I/O) is reported as not
+    // joined.  Such a collector is leaked instead of deleted - the stuck
+    // thread is still executing its member code, so freeing the object
+    // underneath it would be use-after-free.  The OS reclaims the leak when
+    // the process exits, which is exactly the moment this function runs for.
+    if (s_cpu)
+    {
+        const bool joined = s_cpu->Stop();
+        if (joined) delete s_cpu;
+        else LOGE("shutdown: CPU collector thread stuck, leaked until process exit");
+        s_cpu = nullptr;
+    }
+    if (s_ram)
+    {
+        const bool joined = s_ram->Stop();
+        if (joined) delete s_ram;
+        else LOGE("shutdown: RAM collector thread stuck, leaked until process exit");
+        s_ram = nullptr;
+    }
+    if (s_gpu)
+    {
+        const bool joined = s_gpu->Stop();
+        if (joined) delete s_gpu;
+        else LOGE("shutdown: GPU collector thread stuck in a driver call, "
+                  "leaked until process exit");
+        s_gpu = nullptr;
+    }
+    if (s_storage)
+    {
+        const bool joined = s_storage->Stop();
+        if (joined) delete s_storage;
+        else LOGE("shutdown: storage collector thread stuck, leaked until process exit");
+        s_storage = nullptr;
+    }
+    if (s_llm)
+    {
+        const bool joined = s_llm->Stop();
+        if (joined) delete s_llm;
+        else LOGE("shutdown: LLM collector thread stuck, leaked until process exit");
+        s_llm = nullptr;
+    }
 }
 
 void MetricsGetCpu(CpuData& out)

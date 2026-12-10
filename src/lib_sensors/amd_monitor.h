@@ -68,7 +68,14 @@ private:
     };
 
     bool LoadAdl();
-    void FreeAdl();
+    /// Releases the ADL/DXGI handles.  unloadDriver=false is the process-exit
+    /// path: the ADL context is left alone and atiadlxx.dll/dxgi.dll are NOT
+    /// unloaded, because ADL2_Main_Control_Destroy and FreeLibrary of a
+    /// driver-backed DLL are calls into driver code that can stall in its
+    /// teardown hooks; the OS reclaims context and mappings when the process
+    /// dies.  The in-process DXGI factory Release always runs (plain COM, no
+    /// driver I/O once every adapter reference is gone).
+    void FreeAdl(bool unloadDriver = true);
 
     /// ADL initialization: load atiadlxx.dll, resolve ADL2 entry points and
     /// create the context. false means ADL metrics are unavailable.

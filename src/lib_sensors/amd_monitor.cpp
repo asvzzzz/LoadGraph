@@ -38,7 +38,9 @@ AmdMonitor::AmdMonitor()
 AmdMonitor::~AmdMonitor()
 {
 #ifdef PLATFORM_WINDOWS
-    FreeAdl();
+    // Process-exit release: no ADL destroy and no DLL unload (see FreeAdl),
+    // so window teardown can never stall inside the GPU driver's code.
+    FreeAdl(false);
 #endif
 }
 
@@ -542,27 +544,37 @@ void AmdMonitor::OpenDxgi()
     }
 }
 
-void AmdMonitor::FreeAdl()
+void AmdMonitor::FreeAdl(bool unloadDriver)
 {
     if (m_dxgiFactory)
     {
         m_dxgiFactory->Release();
         m_dxgiFactory = nullptr;
     }
-    if (m_adlContext && m_fnDestroy)
+    if (unloadDriver)
     {
-        m_fnDestroy(m_adlContext);
-        m_adlContext = nullptr;
+        if (m_adlContext && m_fnDestroy)
+        {
+            m_fnDestroy(m_adlContext);
+            m_adlContext = nullptr;
+        }
+        if (m_hAdl)
+        {
+            FreeLibrary(m_hAdl);
+            m_hAdl = nullptr;
+        }
+        if (m_hDxgi)
+        {
+            FreeLibrary(m_hDxgi);
+            m_hDxgi = nullptr;
+        }
     }
-    if (m_hAdl)
+    else if (m_adlContext || m_hAdl || m_hDxgi)
     {
-        FreeLibrary(m_hAdl);
-        m_hAdl = nullptr;
-    }
-    if (m_hDxgi)
-    {
-        FreeLibrary(m_hDxgi);
-        m_hDxgi = nullptr;
+        // Process-exit release: the ADL context and the DLL mappings are left
+        // to the OS, see the FreeAdl declaration for why.
+        LOGI("AMD: exit release - ADL context and DLL unloads skipped, "
+             "the OS reclaims them with the process.");
     }
     m_fnCreate       = nullptr;
     m_fnDestroy      = nullptr;

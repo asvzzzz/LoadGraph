@@ -1516,8 +1516,11 @@ void MainFrame::OnClose(wxCloseEvent& evt)
 	if (m_timer.IsRunning()) m_timer.Stop();
 	// Join the HTTP server thread before exiting: the global std::thread in
 	// lib_http must not be destroyed while still joinable (std::terminate).
+	LOGI("OnClose: stopping the HTTP server.");
 	StopHttpServer();
+	LOGI("OnClose: HTTP server stopped, shutting the sensors down.");
 	MetricsShutdown();
+	LOGI("OnClose: sensors shut down, closing the window.");
 
 	evt.Skip();
 }

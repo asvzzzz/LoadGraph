@@ -49,16 +49,23 @@ class WindowsStorageMonitor : public StorageMonitor
 public:
     void Start() override
     {
-        // Guard against a second Start(): assigning to a joinable std::thread
-        // calls std::terminate().
-        if (m_thread.joinable()) return;
+        // Guard against a second Start(): two threads would poll the same
+        // inventory and race on m_metrics.
+        bool expected = false;
+        if (!m_started.compare_exchange_strong(expected, true))
+            return;
         {
             // m_stop is read by the polling thread under the mutex - write it
             // under the same lock to keep the happens-before edge explicit.
             std::lock_guard<std::mutex> lock(m_mutex);
             m_stop = false;
+            m_done = false;
         }
-        m_thread = std::thread([this] {
+        // Detached: Stop() reaps the thread through the m_done handshake
+        // instead of join(), so a WMI call stuck inside COM never blocks the
+        // caller.  MetricsShutdown() leaks the object when Stop() reports it
+        // stuck, so the thread always finds its object alive.
+        std::thread([this] {
             while (true)
             {
                 Collect();
@@ -73,12 +80,15 @@ public:
                 });
                 if (m_stop) break;
             }
-        });
-    }
-
-    void Stop() override
-    {
-        StorageMonitor::Stop();
+            // Completion handshake for Stop(), under the same mutex the
+            // waiter holds, then a notify so it wakes without waiting the
+            // timeout out.
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                m_done = true;
+            }
+            m_cv.notify_all();
+        }).detach();
     }
 
 protected:

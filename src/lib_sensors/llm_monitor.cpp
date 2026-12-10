@@ -458,6 +458,11 @@ void LlmMonitor::Collect()
 
     for (const int port : m_ports)
     {
+        // Shutdown aborts the sweep: a full sweep costs about a second per
+        // silent listener, and making Stop() wait for the remainder is what
+        // froze window teardown on machines with a crowded loopback table.
+        if (m_stopFlag.load(std::memory_order_relaxed))
+            break;
         PortState& st = m_state[port];
         // Auth-walled ports (401) retry faster than dead ones for the first
         // cycles: the vendor key map usually unlocks them within a couple of
@@ -564,6 +569,8 @@ void LlmMonitor::Collect()
         RefreshAutoKeys(nowMs, true);
         for (const int port : m_ports)
         {
+            if (m_stopFlag.load(std::memory_order_relaxed))
+                break;
             PortState& st = m_state[port];
             if (st.hadServer || !st.sawAuthWall) continue;
             if (ApiKeyForPort(port).empty()) continue;   // still no key to try
@@ -577,6 +584,8 @@ void LlmMonitor::Collect()
     // 3 s classification chain above.
     for (const int port : m_ports)
     {
+        if (m_stopFlag.load(std::memory_order_relaxed))
+            break;
         PortState& st = m_state[port];
         if (!st.hadServer || !st.info.alive) continue;
         if (st.rateMs != 0 && nowMs - st.rateMs < kRateTtlMs) continue;
