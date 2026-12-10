@@ -230,11 +230,32 @@ try {
 function viewOn(k) { return viewState[k] !== false; }
 
 function applyView() {
+  // The view gate (this menu) AND the data gate (dataset.dataOk) decide the
+  // display of every tagged element.  Cells, full rows and whole sections carry
+  // data-vk; a side-by-side .chart-row and the .llm-pair do NOT - only their
+  // children do - so they are handled in the second pass below.
   document.querySelectorAll('[data-vk]').forEach(function (el) {
     var on = viewOn(el.getAttribute('data-vk'));
     var dataOk = el.dataset.dataOk !== '0';
     el.style.display = (on && dataOk) ? '' : 'none';
   });
+  // A row container whose every tagged child is hidden would stay display:flex
+  // and keep the height the equal-height solver gave it: an empty band that
+  // blockInfo / updateFlex still count, because the container itself is visible
+  // (offsetParent is not null).  Collapse it, so blockInfo skips it and the
+  // freed height is handed to the remaining rows.  Visibility is read for every
+  // row before any row display is written, so one reflow decides all of them.
+  // .llm-pair-lb is the label strip above the LLM charts; it collapses too so
+  // hiding both strips leaves no empty 18 px band under the statistics text.
+  var rows = document.querySelectorAll('.chart-row, .llm-pair, .llm-pair-lb');
+  var states = [];
+  rows.forEach(function (row) {
+    var tagged = row.querySelectorAll('[data-vk]');
+    var anyVisible = false;
+    tagged.forEach(function (c) { if (c.offsetParent !== null) anyVisible = true; });
+    states.push({ row: row, collapse: tagged.length > 0 && !anyVisible });
+  });
+  states.forEach(function (s) { s.row.style.display = s.collapse ? 'none' : ''; });
 }
 
 function saveView() {
@@ -1013,6 +1034,10 @@ function updateFlex() {
     var llmPair = null;
     if (llmSec && llmSec.offsetParent !== null) {
         llmPair = llmSec.querySelector('.llm-pair');
+        // applyView() collapses the pair when both of its strips are hidden; a
+        // collapsed pair claims no chart row, so it must drop out of the solve
+        // instead of reserving an empty strip of height H.
+        if (llmPair && llmPair.offsetParent === null) llmPair = null;
         // fixedPart is offsetHeight minus the pair, so it already contains the
         // pair's label row; the pair row below therefore claims only its chart
         // height and never the label height again.  Counting the label twice is
