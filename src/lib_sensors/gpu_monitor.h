@@ -23,7 +23,11 @@ struct GpuMetrics
     // keeps an empty chart that reads "--", and the jsonl "type" field becomes
     // "unknown" - so an unmeasured card never looks like an idle one.
     double      loadPercent     = -1.0;
-    double      gpuFreqMhz      = 0.0;   // Current GPU core frequency in MHz
+    // Current GPU core / VRAM clock in MHz. -1.0 means the driver reported
+    // nothing: every viewer gates on >= 0 and shows N/A, and metrics_api
+    // normalizes any non-positive value to -1 on the way out, so a lying
+    // "0 MHz" can never reach the window, the dashboard or the jsonl log.
+    double      gpuFreqMhz      = -1.0;
     // Maximum core / VRAM clock in MHz the driver reports for this card; the
     // Freq and Mem Freq charts take their fixed Y scale from it when known, so
     // an idle flatline sits near the bottom and a boost spike is read against
@@ -37,7 +41,7 @@ struct GpuMetrics
     uint64_t    vramTotalBytes  = 0;     // Total VRAM
     uint64_t    vramUsedBytes   = 0;     // Used VRAM
     double      vramLoadPercent = 0.0;   // VRAM usage percentage
-    double      vramFreqMhz     = 0.0;   // Current VRAM frequency in MHz
+    double      vramFreqMhz     = -1.0;  // Current VRAM frequency in MHz, -1 = N/A
     double      temperature     = -1.0;  // GPU temp in Celsius, -1.0 means N/A
     int         fanRpm          = -1;    // Fan speed in RPM, -1 means N/A (0 = stopped)
     double      fanPercent      = -1.0;  // Fan speed in percent [0,100], -1.0 = N/A
