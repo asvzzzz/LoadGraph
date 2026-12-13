@@ -29,14 +29,18 @@ struct LlmServerMetrics
     std::string model;                // first loaded model name, empty = unknown
     int         modelCount    = 0;    // loaded models reported by the server
     double      genTokPerSec  = -1.0; // generated tokens/s, -1 = N/A
-    // Mean throughput of THIS server over the five most recent minutes it spent
-    // generating (see kAvgWindowSamples in llm_monitor.cpp): only the samples in
-    // which it actually generated are counted, and the window slides sample by
-    // sample instead of restarting every five minutes. Idle time neither adds
-    // nor removes samples, so after a run stops the last working average stays -
+    // Mean throughput of THIS server. For a vendor that publishes its own
+    // session average (Strata's /api/monitor "totals.avgTps", a mean of
+    // per-request decode speeds) this IS the vendor's number, so LoadGraph
+    // and the vendor's screen show the same figure. Everyone else falls back
+    // to our own sliding window: the mean of the samples in which this server
+    // actually generated, the five most recent minutes of generation
+    // (see kAvgWindowSamples in llm_monitor.cpp); idle time neither adds nor
+    // removes samples, so after a run stops the last working average stays -
     // it describes the model that was generating, not the wall clock.
-    // avgSamples is how many generating samples the window holds; viewers print
-    // the average from the second one on, so a single sample is not a trend.
+    // avgSamples is how many samples/requests the printed average rests on;
+    // viewers print the average from the second one on, so a single sample
+    // is not a trend.
     double      avgTokPerSec  = -1.0;
     long long   avgSamples    = 0;
     // A request is being served right now. Live signal, separate from the rate:
@@ -213,6 +217,14 @@ private:
         // server spent generating. An idle period neither adds nor drops
         // anything, so the last working average simply stays on screen.
         std::deque<double> avgWin;
+        // The vendor's own session average, read from its live payload
+        // (Strata's /api/monitor "totals.avgTps" over "usageRequests" served
+        // requests). It averages per-REQUEST decode speeds, a different
+        // weighting than the per-second window above, and it is what the
+        // vendor's own screen prints - so for a server that publishes it the
+        // row shows this number and the two screens agree.
+        double             hostAvgTps    = -1.0;
+        long long          hostAvgReqs   = 0;
     };
 
     // Plain HTTP/1.1 GET over TCP to 127.0.0.1:port (no TLS - all the probe

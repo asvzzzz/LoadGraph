@@ -610,7 +610,17 @@ void LlmMonitor::Collect()
         // working average across a pause.
         while (st.avgWin.size() > kAvgWindowSamples)
             st.avgWin.pop_front();
-        if (st.avgWin.size() >= 2)
+        // A vendor that publishes its own session average wins over the
+        // per-second window: the viewer then prints exactly the number the
+        // vendor's own screen prints. The window keeps filling either way, so
+        // the fallback is warm the moment the vendor stops publishing (older
+        // builds, engine outside the host supervisor).
+        if (st.hostAvgTps > 0.0)
+        {
+            st.info.avgTokPerSec = st.hostAvgTps;
+            st.info.avgSamples   = st.hostAvgReqs;
+        }
+        else if (st.avgWin.size() >= 2)
         {
             double sum = 0.0;
             for (const double s : st.avgWin)
@@ -1982,6 +1992,26 @@ void LlmMonitor::ApplyMonitorJson(const std::string& mon, PortState& st,
         m.nCtx = static_cast<int>(iv);
     if (JsonFindInt(mon, "pid", iv) && iv > 0)
         m.enginePid = static_cast<int>(iv);
+
+    // The host's own session average, scoped to its "totals" object: that is
+    // the figure the vendor's Monitor screen prints, so publishing it in the
+    // row keeps the two screens on the same number (see st.hostAvgTps). A
+    // payload without it clears the cached value - the per-second window
+    // below then carries the average instead.
+    st.hostAvgTps  = -1.0;
+    st.hostAvgReqs = 0;
+    const size_t tot = mon.find("\"totals\"");
+    if (tot != std::string::npos)
+    {
+        double av = 0.0;
+        if (JsonFindDouble(mon, "avgTps", av, tot) && av > 0.0)
+        {
+            st.hostAvgTps = av;
+            long long ur = 0;
+            if (JsonFindInt(mon, "usageRequests", ur, tot) && ur > 0)
+                st.hostAvgReqs = ur;
+        }
+    }
 
     // Newest request entry (requests[] is published newest first). Used for the
     // rate fallback below, for the live "in flight" flag and for the context
