@@ -89,14 +89,23 @@ std::vector<std::pair<std::string, double>> GpuProcMonitor::ReadCounter(HANDLE c
     if (!counter) return out;
     DWORD bufSize = 0, itemCnt = 0;
     const DWORD fmt = PDH_FMT_DOUBLE | PDH_FMT_NOCAP100;
+    // Documented size query: a null buffer only reports the needed size.
     if (PdhGetFormattedCounterArrayW(counter, fmt, &bufSize, &itemCnt, nullptr)
         != PDH_MORE_DATA)
         return out;
-    std::vector<char> buf(bufSize);
-    if (PdhGetFormattedCounterArrayW(counter, fmt, &bufSize, &itemCnt,
-                                     reinterpret_cast<PDH_FMT_COUNTERVALUE_ITEM_W*>(buf.data()))
-        != ERROR_SUCCESS)
-        return out;
+    // The instance list can grow between the size query and the read (a new
+    // process starts); PDH then answers PDH_MORE_DATA again with the new
+    // size. Retry a bounded number of times instead of losing the tick.
+    std::vector<char> buf;
+    DWORD rc = PDH_MORE_DATA;
+    for (int attempt = 0; attempt < 4 && rc == PDH_MORE_DATA; ++attempt)
+    {
+        if (bufSize == 0 || bufSize > 4 * 1024 * 1024) return out;
+        buf.assign(bufSize, 0);
+        rc = PdhGetFormattedCounterArrayW(counter, fmt, &bufSize, &itemCnt,
+                reinterpret_cast<PDH_FMT_COUNTERVALUE_ITEM_W*>(buf.data()));
+    }
+    if (rc != ERROR_SUCCESS) return out;  // missing counter or size never converged
     auto* items = reinterpret_cast<PDH_FMT_COUNTERVALUE_ITEM_W*>(buf.data());
     for (DWORD i = 0; i < itemCnt; ++i) {
         const PDH_FMT_COUNTERVALUE& v = items[i].FmtValue;
@@ -194,13 +203,19 @@ std::string GpuProcMonitor::ProcessName(int pid)
 
 #else  // PLATFORM_LINUX: NVML process lists
 
-// nvmlProcessInfo_v1: pid + charged GPU memory, the layout the unversioned
-// symbol resolves to on every driver branch.
+// nvmlProcessInfo_v2_t - the layout the _v3 process-list symbols fill (the
+// official nvml.h typedefs nvmlProcessInfo_t to it; there is no separate v3
+// struct). The driver writes by offset, so the two instance ids after the
+// memory field must be part of the allocation even though we never read
+// them: a smaller struct would be overrun on MIG-capable drivers.
 namespace {
 struct NvmlProcInfo {
     unsigned int   pid;
     unsigned long long usedGpuMemory;
+    unsigned int   gpuInstanceId;
+    unsigned int   computeInstanceId;
 };
+static_assert(sizeof(NvmlProcInfo) == 24, "nvmlProcessInfo_v2_t layout");
 const int NVML_SUCCESS             = 0;
 const int NVML_ERROR_INSUFFICIENT  = 7; // NVML_ERROR_INSUFFICIENT_SIZE
 }
@@ -225,8 +240,12 @@ bool GpuProcMonitor::InitNvml()
     auto fnInit = reinterpret_cast<FnInit>(dlsym(m_hNvml, "nvmlInit_v2"));
     m_fnGetCount   = reinterpret_cast<FnGetCount>(dlsym(m_hNvml, "nvmlDeviceGetCount_v2"));
     m_fnGetHandle  = reinterpret_cast<FnGetHandle>(dlsym(m_hNvml, "nvmlDeviceGetHandleByIndex_v2"));
-    m_fnGetCompute = reinterpret_cast<FnGetCompute>(dlsym(m_hNvml, "nvmlDeviceGetComputeRunningDrivers"));
-    m_fnGetGraphics = reinterpret_cast<FnGetGraphics>(dlsym(m_hNvml, "nvmlDeviceGetGraphicsRunningDrivers"));
+    // The versioned _v3 symbols are the ones libnvidia-ml.so actually
+    // exports (the unversioned names in nvml.h are only #define aliases);
+    // the old "RunningDrivers" spelling never existed and left this path
+    // permanently unavailable.
+    m_fnGetCompute = reinterpret_cast<FnGetCompute>(dlsym(m_hNvml, "nvmlDeviceGetComputeRunningProcesses_v3"));
+    m_fnGetGraphics = reinterpret_cast<FnGetGraphics>(dlsym(m_hNvml, "nvmlDeviceGetGraphicsRunningProcesses_v3"));
     if (!fnInit || !m_fnGetCount || !m_fnGetHandle || !m_fnGetCompute) {
         dlclose(m_hNvml); m_hNvml = nullptr;
         m_fnGetCount = nullptr;

@@ -26,9 +26,10 @@
 //     BUSIEST adapter describes one process, on the same 0..100 scale as the
 //     per-GPU Load charts.
 //
-//   Linux - NVML process lists (nvmlDeviceGet{Compute,Graphics}RunningDrivers)
-//     give pid + charged VRAM. The driver exposes no per-process utilization
-//     there, so gpuPct stays -1 (N/A) rather than an estimate.
+//   Linux - NVML process lists (nvmlDeviceGet{Compute,Graphics}Running-
+//     Processes_v3) give pid + charged VRAM. The driver exposes no
+//     per-process utilization there, so gpuPct stays -1 (N/A) rather than an
+//     estimate.
 struct GpuProcInfo
 {
     double   gpuPct    = -1.0; // busiest engine on the busiest adapter, -1 = N/A
