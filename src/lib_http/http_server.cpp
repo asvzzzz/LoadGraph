@@ -19,9 +19,11 @@
 #endif
 
 #include <atomic>
+#include <chrono>    // steady_clock deadline of the request header read
 #include <cstdio>    // fopen, fprintf, fflush for the access log
 #include <cstring>   // strlen, strcmp for auth header parsing
 #include <ctime>     // time, strftime, localtime_s/_r for log timestamps
+#include <map>       // per-IP auth ban table
 #include <mutex>
 #include <string>
 #include <system_error>
@@ -289,6 +291,12 @@ static const HttpSocket kHttpInvalidSocket = -1;
 #endif
 static std::atomic<HttpSocket> g_httpActiveClient{kHttpInvalidSocket};
 
+// Maximum request size the server is willing to buffer. The 4 KiB window is
+// plenty for the dashboard's own requests; a larger one (long Authorization
+// header, unusual client) is refused instead of being truncated and
+// half-parsed, which would let a split request slip past the Host guard.
+static const size_t kMaxRequestBytes = 4096;
+
 // ============================================================================
 // HTTP Basic auth (RFC 7617). Credentials come from loadgraph.cfg
 // (http_user / http_pass) and are captured once in StartHttpServer();
@@ -424,6 +432,11 @@ static bool FindHeader(const std::string& req, const char* name, std::string& va
     return false;
 }
 
+// Result of the Host-header guard (CheckHost): allow, refuse with 403, or
+// answer 400 because an HTTP/1.1 request arrived without any Host header
+// (RFC 7230 requires one; accepting its absence reopens the rebinding hole).
+enum HostCheck { kHostOk = 0, kHostForbidden = 1, kHostBadRequest = 2 };
+
 // Host header guard against DNS rebinding. The value is accepted when it is
 // an IP literal (the normal LAN case, http://192.168.x.x:9115), "localhost"
 // or a dot-free LAN name (NetBIOS/mDNS single label such as "nas-box"). A
@@ -431,15 +444,34 @@ static bool FindHeader(const std::string& req, const char* name, std::string& va
 // http_hosts allowlist - that list is how the operator serves the dashboard
 // under their own domain (http://example.com:9115) while pages from the rest
 // of the internet still cannot point their domains at this machine and read
-// /api/metrics as same origin. Requests without a Host header (HTTP/1.0) are
-// accepted - they cannot carry a hostile name.
-static bool HostAllowed(const std::string& req)
+// /api/metrics as same origin. Only HTTP/1.0 requests may omit Host (they
+// predate the header and cannot carry a hostile name); an HTTP/1.1 request
+// without one is a malformed request (400).
+static HostCheck CheckHost(const std::string& req)
 {
+    // Only an explicit HTTP/1.0 request line may skip the Host header.
+    bool allowNoHost = false;
+    {
+        const size_t lineEnd = req.find('\n');
+        std::string line = req.substr(0, lineEnd == std::string::npos
+                                          ? req.size() : lineEnd);
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        const size_t sp = line.find_last_of(' ');
+        if (sp != std::string::npos)
+        {
+            const std::string ver = line.substr(sp + 1);
+            // Exact match only: "HTTP/1.0x" or longer tokens must not pass.
+            allowNoHost = (ver == "HTTP/1.0");
+        }
+    }
+
     std::string host;
-    if (!FindHeader(req, "host", host)) return true;
+    if (!FindHeader(req, "host", host))
+        return allowNoHost ? kHostOk : kHostBadRequest;
 
     const size_t b = host.find_first_not_of(" \t");
-    if (b == std::string::npos) return true;
+    if (b == std::string::npos)
+        return allowNoHost ? kHostOk : kHostBadRequest;
     const size_t e = host.find_last_not_of(" \t");
     host = host.substr(b, e - b + 1);
 
@@ -461,29 +493,29 @@ static bool HostAllowed(const std::string& req)
     if (host.size() >= 2 && host.front() == '[' && host.back() == ']')
         host = host.substr(1, host.size() - 2);
 
-    if (host.empty()) return true;
+    if (host.empty()) return allowNoHost ? kHostOk : kHostBadRequest;
     for (char& c : host)
         if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
-    if (host == "localhost") return true;
+    if (host == "localhost") return kHostOk;
 
     // Operator-specified names (http_hosts): exact, case-insensitive match.
     {
         std::lock_guard<std::mutex> lk(g_hostMtx);
-        if (g_allowAnyHost) return true;
+        if (g_allowAnyHost) return kHostOk;
         for (const std::string& h : g_allowHosts)
-            if (h == host) return true;
+            if (h == host) return kHostOk;
     }
 
     in_addr  a4;
     in6_addr a6;
 #ifdef PLATFORM_WINDOWS
-    if (InetPtonA(AF_INET,  host.c_str(), &a4) == 1) return true;
-    if (InetPtonA(AF_INET6, host.c_str(), &a6) == 1) return true;
+    if (InetPtonA(AF_INET,  host.c_str(), &a4) == 1) return kHostOk;
+    if (InetPtonA(AF_INET6, host.c_str(), &a6) == 1) return kHostOk;
 #else
-    if (inet_pton(AF_INET,  host.c_str(), &a4) == 1) return true;
-    if (inet_pton(AF_INET6, host.c_str(), &a6) == 1) return true;
+    if (inet_pton(AF_INET,  host.c_str(), &a4) == 1) return kHostOk;
+    if (inet_pton(AF_INET6, host.c_str(), &a6) == 1) return kHostOk;
 #endif
-    return host.find('.') == std::string::npos;
+    return (host.find('.') == std::string::npos) ? kHostOk : kHostForbidden;
 }
 
 // Parse "<scheme> <base64(user:pass)>" from an Authorization value.
@@ -516,9 +548,88 @@ static bool SecureCompare(const std::string& a, const std::string& b)
     return diff == 0;
 }
 
+// Forward declaration: EscapeToken is defined later in this file (with the
+// access log), but AuthorizeRequest needs it to keep stderr free of raw
+// attacker bytes.
+static std::string EscapeToken(const char* token);
+
+// ============================================================================
+// Brute-force protection for Basic auth. Basic auth has no challenge state,
+// so without a guard a LAN attacker can fire thousands of guesses per minute
+// at the single built-in account. A small per-IP counter bans an address for
+// 60 s after 5 consecutive failures; expired entries are swept on each call,
+// so the map stays bounded. Only the loopback listener is exempt: the
+// dashboard talking to itself must never lock itself out.
+// ============================================================================
+static const int   kAuthFailBanCount = 5;
+static const time_t kAuthBanSeconds  = 60;
+
+struct AuthBanEntry { int fails = 0; time_t bannedUntil = 0; time_t lastFail = 0; };
+static std::mutex g_authBanMutex;
+static std::map<std::string, AuthBanEntry> g_authBans; // ip -> state
+
+// Failed attempts older than this window do not count toward the ban, and
+// their entries are swept, so an IP that failed once days ago cannot ban
+// itself later and the map stays bounded by actively-failing addresses.
+static const time_t kAuthFailWindow = 300;
+
+// True when this ip may attempt authentication (not banned). Failures older
+// than the window are reset; expired bans and stale entries are swept so the
+// map cannot grow.
+static bool AuthAllowed(const std::string& ip)
+{
+    const time_t now = time(nullptr);
+    std::lock_guard<std::mutex> lk(g_authBanMutex);
+
+    for (auto it = g_authBans.begin(); it != g_authBans.end(); )
+    {
+        if (it->second.bannedUntil != 0 && now >= it->second.bannedUntil)
+            it = g_authBans.erase(it);
+        else if (it->second.bannedUntil == 0 &&
+                 it->second.lastFail != 0 && now - it->second.lastFail > kAuthFailWindow)
+            it = g_authBans.erase(it);
+        else
+            ++it;
+    }
+
+    auto it = g_authBans.find(ip);
+    if (it == g_authBans.end()) return true;
+    if (it->second.bannedUntil != 0 && now < it->second.bannedUntil)
+        return false; // still banned
+    if (it->second.bannedUntil != 0)
+    { it->second.bannedUntil = 0; it->second.fails = 0; } // ban expired
+    if (it->second.lastFail != 0 && now - it->second.lastFail > kAuthFailWindow)
+        it->second.fails = 0;
+    return true;
+}
+
+// Record one failed attempt for this ip; ban it once the threshold is hit.
+static void RecordAuthFailure(const std::string& ip)
+{
+    const time_t now = time(nullptr);
+    std::lock_guard<std::mutex> lk(g_authBanMutex);
+    AuthBanEntry& e = g_authBans[ip];
+    if (e.bannedUntil != 0) return; // already banned
+    if (++e.fails >= kAuthFailBanCount)
+        e.bannedUntil = now + kAuthBanSeconds;
+    e.lastFail = now;
+}
+
+// True when the ip is currently banned. The accept loop checks this before
+// reading, so a banned address gets a silent close instead of more 401s.
+static bool AuthIpBanned(const std::string& ip)
+{
+    std::lock_guard<std::mutex> lk(g_authBanMutex);
+    auto it = g_authBans.find(ip);
+    return it != g_authBans.end() && it->second.bannedUntil != 0
+                           && time(nullptr) < it->second.bannedUntil;
+}
+
 // Decide whether the request may proceed. Returns false when the caller
 // must send a 401 challenge instead (socket close/send is platform code).
-static bool AuthorizeRequest(const std::string& req, const char* path)
+// ip is the peer address string, used for the brute-force ban state.
+static bool AuthorizeRequest(const std::string& req, const char* path,
+                             const std::string& ip)
 {
     AuthSnapshot auth;
     {
@@ -527,6 +638,13 @@ static bool AuthorizeRequest(const std::string& req, const char* path)
     }
     if (!auth.enabled || auth.user.empty())
         return true;
+
+    // Loopback is exempt: the dashboard polling itself must never be locked
+    // out by its own (or a co-located tool's) failed attempts.
+    const bool loopback = (ip == "127.0.0.1");
+    if (!loopback && !AuthAllowed(ip))
+        return false; // banned: the caller answers 401, the accept loop
+                      // already closed newer connections silently
 
     std::string hdrval, userpass;
     if (FindHeader(req, "authorization", hdrval) && ExtractBasicCreds(hdrval, userpass))
@@ -538,7 +656,8 @@ static bool AuthorizeRequest(const std::string& req, const char* path)
             return true;
     }
 
-    fprintf(stderr, "HTTP: auth denied for %s\n", path);
+    if (!loopback) RecordAuthFailure(ip);
+    fprintf(stderr, "HTTP: auth denied for %s\n", EscapeToken(path).c_str());
     return false;
 }
 
@@ -784,6 +903,114 @@ static void PeerText(const sockaddr_in& peer, char* out, size_t outSz)
     snprintf(out, outSz, "%s:%u", ip[0] ? ip : "?", (unsigned)ntohs(peer.sin_port));
 }
 
+// SendBuffer is defined per platform further below; the forward declarations
+// here let the shared helpers below send their responses.
+#ifdef PLATFORM_WINDOWS
+static void SendBuffer(SOCKET client, const char* data, int len);
+#else
+static void SendBuffer(int client, const char* data, int len);
+#endif
+
+// 400: malformed request (missing Host on HTTP/1.1, bad request line, ...).
+// Like 403 it reveals nothing about the host.
+#ifdef PLATFORM_WINDOWS
+static void SendBadRequest(SOCKET client)
+#else
+static void SendBadRequest(int client)
+#endif
+{
+    static const char body[] = "Bad Request";
+    char resp[512];
+    int len = snprintf(resp, sizeof(resp),
+        "HTTP/1.1 400 Bad Request\r\n"
+        "Content-Type: text/plain\r\n"
+        "Connection: close\r\n"
+        "%s"
+        "Content-Length: %u\r\n\r\n%s",
+        kSecurityHeaders, (unsigned int)strlen(body), body);
+    if (len <= 0 || len >= (int)sizeof(resp)) return;
+    SendBuffer(client, resp, len);
+}
+
+// Read one HTTP request from the socket. Returns the number of bytes read,
+// 0 on a clean disconnect with no data, -1 on an error, timeout, deadline or
+// an oversized request (> kMaxRequestBytes). A request is only "complete"
+// once its header block terminator ("\r\n\r\n") has arrived: buffering just
+// the first TCP segment (the old behavior) let a split request slip past the
+// Host guard and handed the trailing bytes to the next reader. The whole
+// read is bounded by a 3 s deadline on top of the per-recv SO_RCVTIMEO, so a
+// slow-dribbling client cannot hold this single-threaded loop for minutes.
+#ifdef PLATFORM_WINDOWS
+static int ReadRequest(SOCKET client, std::string& out)
+#else
+static int ReadRequest(int client, std::string& out)
+#endif
+{
+    out.clear();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    char tmp[1024];
+    while (out.size() < kMaxRequestBytes)
+    {
+        if (std::chrono::steady_clock::now() >= deadline) return -1;
+        const int want = (int)((sizeof(tmp) < kMaxRequestBytes - out.size())
+                                   ? sizeof(tmp) : kMaxRequestBytes - out.size());
+#ifdef PLATFORM_WINDOWS
+        const int n = recv(client, tmp, want, 0);
+#else
+        const int n = (int)recv(client, tmp, (size_t)want, 0);
+#endif
+        if (n < 0) return -1;             // error or SO_RCVTIMEO timeout
+        if (n == 0) break;                // clean disconnect
+        out.append(tmp, (size_t)n);
+        if (out.find("\r\n\r\n") != std::string::npos)
+            return (int)out.size();       // complete header block received
+    }
+    return (out.find("\r\n\r\n") != std::string::npos)
+               ? (int)out.size() : -1;    // oversized or no terminator: refuse
+}
+
+// Parse "<method> <path> HTTP/x.y" from the request line. Both buffers are
+// NUL-terminated. Returns false when the line is missing or malformed. The
+// path token is copied truncated (up to pathCap-1) - callers compare it
+// against fixed literals, so truncation can only produce a 404, never a
+// wrong match. The query string is kept for now and stripped by the caller
+// via StripQuery before comparison.
+static bool ParseRequestLine(const std::string& req, char* method, size_t methodCap,
+                             char* path, size_t pathCap)
+{
+    method[0] = '\0';
+    path[0]   = '\0';
+    const size_t lineEnd = req.find('\n');
+    if (lineEnd == std::string::npos && req.empty()) return false;
+    std::string line = req.substr(0, lineEnd == std::string::npos
+                                          ? req.size() : lineEnd);
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (line.empty()) return false;
+
+    const size_t sp1 = line.find(' ');
+    if (sp1 == std::string::npos || sp1 == 0) return false;
+    const size_t sp2 = line.find(' ', sp1 + 1);
+    if (sp2 == std::string::npos) return false;
+
+    const size_t mlen = sp1;
+    if (mlen >= methodCap) return false;  // absurd method token: malformed
+    memcpy(method, line.data(), mlen);
+    method[mlen] = '\0';
+
+    const size_t plen = sp2 - sp1 - 1;
+    const size_t cop = (plen < pathCap - 1) ? plen : pathCap - 1;
+    memcpy(path, line.data() + sp1 + 1, cop);
+    path[cop] = '\0';
+    return true;
+}
+
+// Remove the query string from a path in place (everything from '?').
+static void StripQuery(std::string& path)
+{
+    const size_t q = path.find('?');
+    if (q != std::string::npos) path.resize(q);
+}
+
 #ifdef PLATFORM_WINDOWS
 // Create + bind + listen the server socket on the CALLER thread so bind()
 // errors (port in use) are visible to the caller synchronously.
@@ -913,37 +1140,68 @@ static void HttpServeLoop(SOCKET srv, int port, const AppConfig& cfg)
         setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, (const char*)&rcvTimeout, sizeof(rcvTimeout));
         setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, (const char*)&sndTimeout, sizeof(sndTimeout));
 
-        char req[4096] = {};
-        int n = recv(client, req, sizeof(req) - 1, 0);
-        if (n <= 0)
+        // Banned address (5 failed auths inside the window): close silently,
+        // no response bytes at all.
+        char ipTxt[INET_ADDRSTRLEN] = {};
+        InetNtopA(AF_INET, &peer.sin_addr, ipTxt, (DWORD)sizeof(ipTxt));
+        if (AuthIpBanned(ipTxt))
         {
-            // Connection with no request bytes (port scan, aborted client):
-            // record the IP anyway.
+            endClient(client);
+            continue;
+        }
+
+        // Read until the full header block arrives (or the cap/deadline is
+        // hit): a single recv() would treat a split request as complete.
+        std::string reqStr;
+        const int rn = ReadRequest(client, reqStr);
+        if (rn <= 0)
+        {
+            // Connection with no request bytes (port scan, aborted client)
+            // or an oversized/incomplete request: record the IP anyway.
             HttpLogAccess(peerTxt, "-", "-", 0, nullptr);
             endClient(client);
             continue;
         }
-        req[n] = '\0';
 
         char method[8] = {}, path[512] = {};
-        sscanf(req, "%7s %511s", method, path);
-        const std::string reqStr(req);  // full text, logged for invalid requests
-        bool isMetrics   = (strcmp(method, "GET") == 0 && strcmp(path, "/api/metrics") == 0);
-        bool isIndex     = (strcmp(method, "GET") == 0 && strcmp(path, "/") == 0);
-        bool isFavicon   = (strcmp(method, "GET") == 0 && strcmp(path, "/favicon.ico") == 0);
+        const bool parsed = ParseRequestLine(reqStr, method, sizeof(method),
+                                             path, sizeof(path));
+        std::string pathStr = path;
+        StripQuery(pathStr);  // "/api/metrics?x=1" must still match
+        bool isMetrics = (strcmp(method, "GET") == 0 && pathStr == "/api/metrics");
+        bool isIndex   = (strcmp(method, "GET") == 0 && pathStr == "/");
+        bool isFavicon = (strcmp(method, "GET") == 0 && pathStr == "/favicon.ico");
+
+        // Malformed request line: refuse before revealing anything.
+        if (!parsed)
+        {
+            HttpLogAccess(peerTxt, "-", path, 400, &reqStr);
+            SendBadRequest(client);
+            endClient(client);
+            continue;
+        }
 
         // Host guard first: a rebinding request is refused before the server
         // even reveals that it needs credentials.
-        if (!HostAllowed(reqStr))
+        const HostCheck hc = CheckHost(reqStr);
+        if (hc != kHostOk)
         {
-            HttpLogAccess(peerTxt, method, path, 403, &reqStr);
-            SendForbidden(client);
+            if (hc == kHostBadRequest)
+            {
+                HttpLogAccess(peerTxt, method, path, 400, &reqStr);
+                SendBadRequest(client);
+            }
+            else
+            {
+                HttpLogAccess(peerTxt, method, path, 403, &reqStr);
+                SendForbidden(client);
+            }
             endClient(client);
             continue;
         }
 
         // Basic auth gate for all endpoints (metrics JSON included).
-        if (!AuthorizeRequest(reqStr, path))
+        if (!AuthorizeRequest(reqStr, path, ipTxt))
         {
             HttpLogAccess(peerTxt, method, path, 401, &reqStr);
             SendUnauthorized(client);
@@ -1145,37 +1403,68 @@ static void HttpServeLoop(int srv, int port, const AppConfig& cfg)
         setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &rcvTo, sizeof(rcvTo));
         setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &sndTo, sizeof(sndTo));
 
-        char req[4096] = {};
-        int n = recv(client, req, sizeof(req) - 1, 0);
-        if (n <= 0)
+        // Banned address (5 failed auths inside the window): close silently,
+        // no response bytes at all.
+        char ipTxt[INET_ADDRSTRLEN] = {};
+        inet_ntop(AF_INET, &peer.sin_addr, ipTxt, (socklen_t)sizeof(ipTxt));
+        if (AuthIpBanned(ipTxt))
         {
-            // Connection with no request bytes (port scan, aborted client):
-            // record the IP anyway.
+            endClient(client);
+            continue;
+        }
+
+        // Read until the full header block arrives (or the cap/deadline is
+        // hit): a single recv() would treat a split request as complete.
+        std::string reqStr;
+        const int rn = ReadRequest(client, reqStr);
+        if (rn <= 0)
+        {
+            // Connection with no request bytes (port scan, aborted client)
+            // or an oversized/incomplete request: record the IP anyway.
             HttpLogAccess(peerTxt, "-", "-", 0, nullptr);
             endClient(client);
             continue;
         }
-        req[n] = '\0';
 
         char method[8] = {}, path[512] = {};
-        sscanf(req, "%7s %511s", method, path);
-        const std::string reqStr(req);  // full text, logged for invalid requests
-        bool isMetrics   = (strcmp(method, "GET") == 0 && strcmp(path, "/api/metrics") == 0);
-        bool isIndex     = (strcmp(method, "GET") == 0 && strcmp(path, "/") == 0);
-        bool isFavicon   = (strcmp(method, "GET") == 0 && strcmp(path, "/favicon.ico") == 0);
+        const bool parsed = ParseRequestLine(reqStr, method, sizeof(method),
+                                             path, sizeof(path));
+        std::string pathStr = path;
+        StripQuery(pathStr);  // "/api/metrics?x=1" must still match
+        bool isMetrics = (strcmp(method, "GET") == 0 && pathStr == "/api/metrics");
+        bool isIndex   = (strcmp(method, "GET") == 0 && pathStr == "/");
+        bool isFavicon = (strcmp(method, "GET") == 0 && pathStr == "/favicon.ico");
+
+        // Malformed request line: refuse before revealing anything.
+        if (!parsed)
+        {
+            HttpLogAccess(peerTxt, "-", path, 400, &reqStr);
+            SendBadRequest(client);
+            endClient(client);
+            continue;
+        }
 
         // Host guard first: a rebinding request is refused before the server
         // even reveals that it needs credentials.
-        if (!HostAllowed(reqStr))
+        const HostCheck hc = CheckHost(reqStr);
+        if (hc != kHostOk)
         {
-            HttpLogAccess(peerTxt, method, path, 403, &reqStr);
-            SendForbidden(client);
+            if (hc == kHostBadRequest)
+            {
+                HttpLogAccess(peerTxt, method, path, 400, &reqStr);
+                SendBadRequest(client);
+            }
+            else
+            {
+                HttpLogAccess(peerTxt, method, path, 403, &reqStr);
+                SendForbidden(client);
+            }
             endClient(client);
             continue;
         }
 
         // Basic auth gate for all endpoints (metrics JSON included).
-        if (!AuthorizeRequest(reqStr, path))
+        if (!AuthorizeRequest(reqStr, path, ipTxt))
         {
             HttpLogAccess(peerTxt, method, path, 401, &reqStr);
             SendUnauthorized(client);
