@@ -184,6 +184,11 @@ protected:
                     }
                     SysFreeString(query);
                 }
+                // Release the WMI service interface: ConnectServer acquired it
+                // and the enumerator's release does not drop this reference,
+                // so without it every poll leaked one COM reference.
+                pSvc->Release();
+                pSvc = nullptr;
             }
             pLoc->Release();
         }
