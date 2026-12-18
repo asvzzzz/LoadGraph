@@ -1,3 +1,41 @@
+loadgraph (1.0.5-1) noble; urgency=medium
+
+  * NVIDIA: the NVAPI fallback path was silently dead and is now fixed.
+    MAKE_NVAPI_VERSION encoded the struct size in the wrong half of the
+    version field, so every version-checked call answered
+    INCOMPATIBLE_STRUCT_VERSION, and two structs (dynamic pstates, clock
+    frequencies) used layouts the driver never accepts.  Verified field by
+    field against the official NVIDIA/nvapi headers and pinned with static
+    asserts; the NVML primary path is untouched.
+  * AMD: when the DXGI video-memory query answers zero used - what it does
+    in sessions without a local graphics context (RDP, headless) - the
+    driver's own ADL2_Adapter_DedicatedVRAMUsage_Get counter is used
+    instead, bounded by the total.  Every Overdrive query now logs its
+    return code and raw fields once per adapter, so a driver refusal is
+    distinguishable from a misread answer in loadgraph.log.
+  * GPU metrics: an unmeasured current clock is -1 (N/A) inside the sensor
+    layer, not a lying 0 MHz; the viewers already gated on >= 0.
+  * LLM monitor: a vendor's own session average wins over the per-second
+    window - Strata's published totals.avgTps is what its Monitor screen
+    prints, and the LoadGraph line now shows the same number.
+  * HTTP server: a request split across TCP segments can no longer slip
+    past the Host guard (the header block is read to its terminator, with a
+    4 KiB cap and a 3 s deadline); HTTP/1.1 without a Host header is 400;
+    a queried /api/metrics matches like browsers send it; Basic auth is
+    brute-force guarded (5 failures ban an address for 60 s, loopback
+    exempt); the auth-denied stderr line is escaped.
+  * Storage: the WMI service interface is released - one COM reference
+    leaked per inventory poll before.
+  * GPU process attribution: the NVML process lists resolve the _v3
+    symbols the library actually exports (the old names never existed, so
+    per-process VRAM was permanently N/A on Linux), the info struct grew
+    to the layout the driver fills, and a PDH instance list that grows
+    between the size query and the read is retried instead of lost.
+  * Version metadata moved to 1.0.5: VERSION, the CMake project version and
+    the two man pages.
+
+  -- Sergey Andyk <asvzzz@narod.ru>  Fri, 18 Dec 2026 09:30:00 +0700
+
 loadgraph (1.0.4-1) noble; urgency=medium
 
   * Web dashboard: a View menu that hides individual charts, the web twin
